@@ -5225,6 +5225,7 @@ void otto_l3_remove(struct otto_dsa_priv *priv)
 
 	/* A replay would register the FIB notifier again */
 	disable_delayed_work_sync(&ctrl->resync_work);
+	disable_delayed_work_sync(&ctrl->neigh_work);
 
 	if (ctrl->nd_nb.notifier_call) {
 		unregister_netdevice_notifier(&ctrl->nd_nb);
@@ -5336,6 +5337,54 @@ static void otto_l3_resync_work_do(struct work_struct *work)
 	mod_delayed_work(system_long_wq, &ctrl->resync_work, ctrl->resync_delay);
 }
 
+#define OTTO_L3_NEIGH_CHECK_INTERVAL	(15 * HZ)
+
+/* What the hardware forwards never reaches the CPU, so the kernel sees no
+ * traffic that would confirm the neighbour behind it: the entry goes stale
+ * and stays so, and a host that left or changed its MAC keeps its row. Have
+ * the kernel probe every stale neighbour a forwarding route goes through. One
+ * that answers is confirmed, one that does not fails, and the neighbour event
+ * of that turns its routes to trapping, or takes its neighbour route out.
+ */
+static void otto_l3_neigh_work_do(struct work_struct *work)
+{
+	struct otto_l3_ctrl *ctrl = container_of(to_delayed_work(work), struct otto_l3_ctrl,
+						 neigh_work);
+	struct otto_l3_route *r;
+
+	rtnl_lock();
+	mutex_lock(&ctrl->resource_lock);
+	list_for_each_entry(r, &ctrl->routes_list, list) {
+		bool v4 = r->attr.type == ROUTE_TYPE_IP4UC;
+		struct net_device *ndev;
+		struct neighbour *n;
+
+		if (!r->hw_forward || !otto_l3_route_has_gw(r))
+			continue;
+		if (!v4 && !IS_REACHABLE(CONFIG_IPV6))
+			continue;
+
+		ndev = __dev_get_by_index(&init_net, r->gw_ifindex);
+		if (!ndev)
+			continue;
+
+		if (v4)
+			n = neigh_lookup(&arp_tbl, &r->gw_ip.s6_addr32[3], ndev);
+		else
+			n = neigh_lookup(&nd_tbl, &r->gw_ip, ndev);
+		if (!n)
+			continue;
+
+		if (READ_ONCE(n->nud_state) & NUD_STALE)
+			neigh_event_send(n, NULL);
+		neigh_release(n);
+	}
+	mutex_unlock(&ctrl->resource_lock);
+	rtnl_unlock();
+
+	queue_delayed_work(system_long_wq, &ctrl->neigh_work, OTTO_L3_NEIGH_CHECK_INTERVAL);
+}
+
 int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 {
 	const struct of_device_id *match;
@@ -5354,6 +5403,7 @@ int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 	/* Until the FIB notifier is in place there is nothing to replay */
 	INIT_DELAYED_WORK(&ctrl->resync_work, otto_l3_resync_work_do);
 	disable_delayed_work(&ctrl->resync_work);
+	INIT_DELAYED_WORK(&ctrl->neigh_work, otto_l3_neigh_work_do);
 	ctrl->neigh_max = OTTO_L3_NEIGH_MAX;
 	ctrl->neigh_min = OTTO_L3_NEIGH_MIN;
 
@@ -5427,6 +5477,8 @@ int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 		smp_mb(); /* pairs with the one in otto_l3_resync_request() */
 		if (READ_ONCE(ctrl->resync_wanted))
 			queue_delayed_work(system_long_wq, &ctrl->resync_work, 0);
+		queue_delayed_work(system_long_wq, &ctrl->neigh_work,
+				   OTTO_L3_NEIGH_CHECK_INTERVAL);
 	}
 
 	if (ctrl->cfg->dbgfs_init)
