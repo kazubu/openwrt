@@ -1050,6 +1050,38 @@ static int otto_fdb_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(otto_fdb);
 
+/* How many entries the L2 table holds of what it has room for */
+static int otto_fdb_usage_show(struct seq_file *m, void *v)
+{
+	struct otto_dsa_priv *priv = m->private;
+	int uc = 0, cam = 0;
+
+	guard(mutex)(&priv->reg_mutex);
+
+	for (int i = 0; i < priv->l2_rows; i++) {
+		struct otto_l2_entry e = {};
+
+		if (!((i + 1) % 64))
+			cond_resched();
+
+		otto_l2_read(priv, i, &e);
+		if (!e.valid)
+			continue;
+
+		if (i < priv->l2_hash_rows)
+			uc++;
+		else
+			cam++;
+	}
+
+	seq_puts(m, "RESOURCE USED SIZE\n");
+	seq_printf(m, "l2_hash_entries %d %d\n", uc, priv->l2_hash_rows);
+	seq_printf(m, "l2_cam_entries %d %d\n", cam, priv->l2_rows - priv->l2_hash_rows);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(otto_fdb_usage);
+
 static void otto_fdb_dbgfs_remove(void *data)
 {
 	debugfs_remove_recursive(data);
@@ -1075,4 +1107,5 @@ void otto_fdb_dbgfs_init(struct otto_dsa_priv *priv)
 		return;
 
 	debugfs_create_file("fdb", 0400, root, priv, &otto_fdb_fops);
+	debugfs_create_file("usage", 0400, root, priv, &otto_fdb_usage_fops);
 }

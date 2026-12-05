@@ -625,6 +625,46 @@ static int otto_tc_rules_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(otto_tc_rules);
 
+static int otto_tc_block_used(struct otto_dsa_priv *priv, int block)
+{
+	int used = 0;
+
+	for (int i = block * PIE_BLOCK_SIZE; i < (block + 1) * PIE_BLOCK_SIZE; i++)
+		used += test_bit(i, priv->pie_use_bm);
+
+	return used;
+}
+
+/* The rows in use in each PIE block, whoever took them, and on RTL930x what
+ * otto_pie_930x_init() made the block for: the flower rules with IPv4
+ * addresses or none go to the first six of sixteen, those on the egress of a
+ * VLAN device to the next and those with IPv6 addresses to the two after it.
+ * A rule takes two rows where it matches on more than one template of its
+ * blocks holds, see otto_pie_930x_rule_add().
+ */
+static int otto_tc_usage_show(struct seq_file *m, void *v)
+{
+	struct otto_dsa_priv *priv = m->private;
+	int blocks = priv->r->n_pie_blocks;
+	const char *use;
+
+	seq_puts(m, "BLOCK USED SIZE USE\n");
+	for (int b = 0; b < blocks; b++) {
+		use = "-";
+		if (priv->family_id == RTL9300_FAMILY_ID)
+			use = b < RTL930X_PIE_EGRESS_BLOCK ? "ipv4" :
+			      b < RTL930X_PIE_IP6_BLOCK ? "egress" :
+			      b < RTL930X_PIE_FLOWER_BLOCKS ? "ipv6" : "other";
+
+		seq_printf(m, "%d %d %d %s\n", b,
+			   otto_tc_block_used(priv, b),
+			   PIE_BLOCK_SIZE, use);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(otto_tc_usage);
+
 int otto_tc_init(struct otto_dsa_priv *priv)
 {
 	int err;
@@ -651,6 +691,7 @@ int otto_tc_init(struct otto_dsa_priv *priv)
 
 	priv->tc_dbgfs = debugfs_create_dir("realtek_otto_acl", NULL);
 	debugfs_create_file("rules", 0400, priv->tc_dbgfs, priv, &otto_tc_rules_fops);
+	debugfs_create_file("usage", 0400, priv->tc_dbgfs, priv, &otto_tc_usage_fops);
 
 	/* Rules on the bridge and its VLAN devices need the rules in order */
 	if (priv->family_id == RTL9300_FAMILY_ID && priv->r->pie_cls_flower) {
