@@ -26,8 +26,9 @@
  *   the gateway's L2 entry, or redirects to the CPU port. Of the rules that
  *   match, the one at the lowest index acts.
  *
- * Driver logic on RTL930x. IPv4 /32 routes go to the host table, all others,
- * IPv6 /128 included, to the prefix table. A route takes its entry as soon as
+ * Driver logic on RTL930x. IPv4 /32 and IPv6 /128 routes go to the host table,
+ * all others to the prefix table, and so does a /128 the host table has no
+ * place for. A route takes its entry as soon as
  * it is added, trapping to the CPU, and forwards once the gateway's neighbour
  * is resolved and its MAC is learnt on a port. It traps again when the
  * neighbour goes away. A destination the switch must not forward itself - an
@@ -1842,6 +1843,8 @@ static void otto_l3_fib4_trap_report(struct otto_l3_ctrl *ctrl, struct otto_l3_r
  * before main: while an address is the switch's own, the entry is the local
  * route's, and a host route from main for that address keeps out of it.
  */
+static void otto_l3_fib6_flags_report(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r);
+
 static bool otto_l3_host_same_dst(const struct otto_l3_route *a, const struct otto_l3_route *b)
 {
 	if (a->attr.type != b->attr.type)
@@ -1886,6 +1889,7 @@ static void otto_l3_host_unshadow(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 			q->hw_forward = q->attr.action == ROUTE_ACT_FORWARD;
 			otto_l3_fib4_flags_set(ctrl, q, q->attr.action == ROUTE_ACT_FORWARD,
 					       q->attr.action != ROUTE_ACT_FORWARD, false);
+			otto_l3_fib6_flags_report(ctrl, q);
 		}
 		return;
 	}
@@ -2360,6 +2364,18 @@ static void otto_l3_route_trap_hw(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 	otto_l3_route_rewrite(ctrl, r);
 }
 
+/* Whether the destination of a route has its entry: the slot of a host route,
+ * which is the local route's while that shadows it, or the row of a prefix
+ * route
+ */
+static bool otto_l3_route_in_hw(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r)
+{
+	if (!r->is_host_route)
+		return r->row >= FIRST_PREFIX_ROW;
+
+	return otto_l3_host_shadowed(ctrl, r) || ctrl->cfg->find_slot(ctrl, r, true) >= 0;
+}
+
 static void otto_l3_fib6_flags_report(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r)
 {
 	bool trap;
@@ -2370,8 +2386,8 @@ static void otto_l3_fib6_flags_report(struct otto_l3_ctrl *ctrl, struct otto_l3_
 	/* A route takes its row when it is added, so one still without a
 	 * row is one that could not be placed.
 	 */
-	trap = r->attr.action == ROUTE_ACT_TRAP2CPU;
-	if (r->row >= FIRST_PREFIX_ROW)
+	trap = r->attr.action == ROUTE_ACT_TRAP2CPU || otto_l3_host_shadowed(ctrl, r);
+	if (otto_l3_route_in_hw(ctrl, r))
 		fib6_info_hw_flags_set(&init_net, r->f6i, !trap, trap, false);
 	else
 		fib6_info_hw_flags_set(&init_net, r->f6i, false, false, true);
@@ -3457,6 +3473,42 @@ static int otto_l3_fib_check_v6(struct otto_l3_ctrl *ctrl, struct fib6_info *rt,
  * every address of the box does, and each costs an entry, which on RTL930x
  * is three rows.
  */
+/* A /128 is a host entry, as a /32 is, where the host table has a place for
+ * it: an IPv6 entry takes three of the six slots of its bucket, and the ids
+ * are shared with IPv4. One that finds none takes rows of the prefix table
+ * as any other prefix does, and so does one whose destination another table's
+ * route already holds there, which a host entry would take the packets from.
+ */
+static int otto_l3_v6_kind(struct otto_l3_ctrl *ctrl, const struct in6_addr *dst, int plen)
+{
+	struct otto_l3_route *q, *key;
+	int kind = ROUTE_PREFIX;
+
+	if (plen != 128 || !ctrl->cfg->host_route_write || !ctrl->cfg->find_slot)
+		return ROUTE_PREFIX;
+
+	if (bitmap_full(ctrl->host_route_use_bm, MAX_HOST_ROUTES))
+		return ROUTE_PREFIX;
+
+	list_for_each_entry(q, &ctrl->routes_list, list)
+		if (!q->is_host_route && q->attr.type == ROUTE_TYPE_IP6UC &&
+		    q->prefix_len == 128 && ipv6_addr_equal(&q->dst_ip6, dst))
+			return ROUTE_PREFIX;
+
+	key = kzalloc(sizeof(*key), GFP_KERNEL);
+	if (!key)
+		return ROUTE_PREFIX;
+
+	key->attr.type = ROUTE_TYPE_IP6UC;
+	key->dst_ip6 = *dst;
+	if (ctrl->cfg->find_slot(ctrl, key, true) >= 0 ||
+	    ctrl->cfg->find_slot(ctrl, key, false) >= 0)
+		kind = ROUTE_HOST;
+	kfree(key);
+
+	return kind;
+}
+
 static int otto_l3_fib_trap_v6(struct otto_l3_ctrl *ctrl, struct fib6_info *rt,
 			       unsigned int members)
 {
@@ -3479,7 +3531,8 @@ static int otto_l3_fib_trap_v6(struct otto_l3_ctrl *ctrl, struct fib6_info *rt,
 	if (route)
 		otto_l3_route_teardown(ctrl, route);
 
-	route = otto_l3_route_alloc(ctrl, &in6addr_any, ROUTE_PREFIX);
+	route = otto_l3_route_alloc(ctrl, &in6addr_any,
+				    otto_l3_v6_kind(ctrl, &rt->fib6_dst.addr, rt->fib6_dst.plen));
 	if (!route) {
 		dev_err(ctrl->dev, "no row to trap %pI6c/%d\n",
 			&rt->fib6_dst.addr, rt->fib6_dst.plen);
@@ -3778,7 +3831,8 @@ static int otto_l3_fib_add_v6(struct otto_l3_ctrl *ctrl, struct fib6_entry_notif
 
 	vlan = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : 0;
 
-	route = otto_l3_route_alloc(ctrl, gw, ROUTE_PREFIX);
+	route = otto_l3_route_alloc(ctrl, gw,
+				    otto_l3_v6_kind(ctrl, &rt->fib6_dst.addr, rt->fib6_dst.plen));
 	if (!route) {
 		dev_err(ctrl->dev, "could not allocate a route for gw %pI6c\n", gw);
 		goto out_failed;
@@ -3822,13 +3876,17 @@ static int otto_l3_fib_add_v6(struct otto_l3_ctrl *ctrl, struct fib6_entry_notif
 	 */
 	route->attr.action = ROUTE_ACT_TRAP2CPU;
 	route->attr.valid = true;
-	route->row = otto_l3_route_place(ctrl, route);
-	if (route->row < 0) {
-		fib6_info_hw_flags_set(&init_net, rt, false, false, true);
+	if (route->is_host_route) {
+		otto_l3_route_install(ctrl, route);
 	} else {
-		ctrl->cfg->route_write(ctrl, route->row, route);
-		fib6_info_hw_flags_set(&init_net, rt, false, true, false);
+		route->row = otto_l3_route_place(ctrl, route);
+		if (route->row >= 0)
+			ctrl->cfg->route_write(ctrl, route->row, route);
 	}
+	if (otto_l3_route_in_hw(ctrl, route))
+		fib6_info_hw_flags_set(&init_net, rt, false, true, false);
+	else
+		fib6_info_hw_flags_set(&init_net, rt, false, false, true);
 
 	otto_l3_port_gw_resolve(ctrl, route, ndev, &nd_tbl, gw);
 
@@ -4045,8 +4103,7 @@ static void otto_l3_rules_check(struct otto_l3_ctrl *ctrl, int family)
 			r->hw_forward = false;
 			otto_l3_route_rewrite(ctrl, r);
 			otto_l3_fib4_trap_report(ctrl, r);
-			if (IS_REACHABLE(CONFIG_IPV6) && r->f6i && r->row >= FIRST_PREFIX_ROW)
-				fib6_info_hw_flags_set(&init_net, r->f6i, false, true, false);
+			otto_l3_fib6_flags_report(ctrl, r);
 			continue;
 		}
 
