@@ -277,6 +277,8 @@ struct pie_rule {
 	bool valid;
 	bool cond_not;		/* Matches when conditions not match */
 	bool cond_and1;		/* And this rule 2n with the next rule 2n+1 in same block */
+	bool and_pair;		/* The rule takes two rows, id and id + 1 */
+	bool no_action;		/* Row of a pair that only matches */
 	bool cond_and2;		/* And this rule m in block 2n with rule m in block 2n+1 */
 	bool ivalid;
 

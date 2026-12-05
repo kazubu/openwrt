@@ -49,6 +49,9 @@
 #define RTL931X_ACL_PORT_LOOKUP_CTRL(p)		(0x44F8 + (((p) << 2)))
 
 #define RTL930X_PIE_BLK_PHASE_CTRL		(0xA5A4)
+/* User defined templates 5-9: twelve field IDs of six bits, five to a word */
+#define RTL930X_PIE_TMPLTE_CTRL(t, i)		(0xa5a8 + ((t) - 5) * 12 + ((i) / 5) * 4)
+#define RTL930X_PIE_TMPLTE_FIELD_SHIFT(i)	(((i) % 5) * 6)
 #define RTL931X_PIE_BLK_PHASE_CTRL		(0x4184)
 
 #define N_FIXED_FIELDS 12
@@ -2026,8 +2029,10 @@ enum rtl930x_template_field_id {
 
 /* Number of fixed templates predefined in the RTL9300 SoC */
 #define RTL930X_N_FIXED_TEMPLATES 5
+/* The templates after those are ours, written by otto_pie_930x_init() */
+#define RTL930X_N_TEMPLATES 7
 /* RTL9300 specific predefined templates */
-static enum rtl930x_template_field_id rtl930x_fixed_templates[RTL930X_N_FIXED_TEMPLATES][N_FIXED_FIELDS] = {
+static enum rtl930x_template_field_id rtl930x_fixed_templates[RTL930X_N_TEMPLATES][N_FIXED_FIELDS] = {
 	{
 	  RTL930X_TEMPLATE_FIELD_DMAC0, RTL930X_TEMPLATE_FIELD_DMAC1, RTL930X_TEMPLATE_FIELD_DMAC2,
 	  RTL930X_TEMPLATE_FIELD_SMAC0, RTL930X_TEMPLATE_FIELD_SMAC1, RTL930X_TEMPLATE_FIELD_SMAC2,
@@ -2053,6 +2058,23 @@ static enum rtl930x_template_field_id rtl930x_fixed_templates[RTL930X_N_FIXED_TE
 	  RTL930X_TEMPLATE_FIELD_SIP3, RTL930X_TEMPLATE_FIELD_SIP4, RTL930X_TEMPLATE_FIELD_SIP5,
 	  RTL930X_TEMPLATE_FIELD_SIP6, RTL930X_TEMPLATE_FIELD_SIP7, RTL930X_TEMPLATE_FIELD_VLAN,
 	  RTL930X_TEMPLATE_FIELD_RANGE_CHK, RTL930X_TEMPLATE_FIELD_SPM0, RTL930X_TEMPLATE_FIELD_SPM1
+	}, {
+	  /* A piece of an IPv6 address only matches in the field of its own
+	   * number, the way the fixed templates have them: SIP4 or DIP4 in
+	   * field 4. One template cannot hold both addresses, not in part either.
+	   *
+	   * 5: an IPv6 destination with VLAN and L4
+	   */
+	  RTL930X_TEMPLATE_FIELD_DIP0, RTL930X_TEMPLATE_FIELD_DIP1, RTL930X_TEMPLATE_FIELD_DIP2,
+	  RTL930X_TEMPLATE_FIELD_DIP3, RTL930X_TEMPLATE_FIELD_DIP4, RTL930X_TEMPLATE_FIELD_DIP5,
+	  RTL930X_TEMPLATE_FIELD_DIP6, RTL930X_TEMPLATE_FIELD_DIP7, RTL930X_TEMPLATE_FIELD_ITAG,
+	  RTL930X_TEMPLATE_FIELD_IP_TOS_PROTO, RTL930X_TEMPLATE_FIELD_L4_SPORT, RTL930X_TEMPLATE_FIELD_L4_DPORT
+	}, {
+	  /* 6: an IPv6 source with VLAN and L4 */
+	  RTL930X_TEMPLATE_FIELD_SIP0, RTL930X_TEMPLATE_FIELD_SIP1, RTL930X_TEMPLATE_FIELD_SIP2,
+	  RTL930X_TEMPLATE_FIELD_SIP3, RTL930X_TEMPLATE_FIELD_SIP4, RTL930X_TEMPLATE_FIELD_SIP5,
+	  RTL930X_TEMPLATE_FIELD_SIP6, RTL930X_TEMPLATE_FIELD_SIP7, RTL930X_TEMPLATE_FIELD_ITAG,
+	  RTL930X_TEMPLATE_FIELD_IP_TOS_PROTO, RTL930X_TEMPLATE_FIELD_L4_SPORT, RTL930X_TEMPLATE_FIELD_L4_DPORT
 	},
 };
 
@@ -2401,7 +2423,8 @@ int otto_pie_930x_rule_write(struct otto_dsa_priv *priv, int idx, struct pie_rul
 		pr_debug("%s: %d, t_select: %08x\n", __func__, idx, t_select);
 		otto_pie_930x_write_fixed_fields(r, pr);
 		otto_pie_930x_write_templated(r, pr, rtl930x_fixed_templates[template]);
-		otto_pie_930x_write_action(r, pr);
+		if (!pr->no_action)
+			otto_pie_930x_write_action(r, pr);
 	}
 
 	tbl = otto_table_acquire(RTL9300_TBL_IACL);
@@ -2466,7 +2489,7 @@ static bool otto_pie_930x_templ_has(int t, enum rtl930x_template_field_id field_
  * depend on the SoC
  */
 static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
-					 struct pie_rule *pr, int t, int block)
+					 struct pie_rule *pr, int t)
 {
 	if (t < 0 || t >= ARRAY_SIZE(rtl930x_fixed_templates))
 		return -1;
@@ -2478,18 +2501,18 @@ static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
 		return -1;
 
 	if (pr->is_ipv6) {
-		if ((pr->sip6_m.s6_addr32[0] ||
-		     pr->sip6_m.s6_addr32[1] ||
-		     pr->sip6_m.s6_addr32[2] ||
-		     pr->sip6_m.s6_addr32[3]) &&
-		    !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_SIP2))
-			return -1;
-		if ((pr->dip6_m.s6_addr32[0] ||
-		     pr->dip6_m.s6_addr32[1] ||
-		     pr->dip6_m.s6_addr32[2] ||
-		     pr->dip6_m.s6_addr32[3]) &&
-		    !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_DIP2))
-			return -1;
+		/* Field 0 holds the last 16 bits of an address, field 7 the first */
+		for (int i = 0; i < 8; i++) {
+			int sip = i < 2 ? RTL930X_TEMPLATE_FIELD_SIP0 + i :
+					  RTL930X_TEMPLATE_FIELD_SIP2 + i - 2;
+			int dip = i < 2 ? RTL930X_TEMPLATE_FIELD_DIP0 + i :
+					  RTL930X_TEMPLATE_FIELD_DIP2 + i - 2;
+
+			if (pr->sip6_m.s6_addr16[7 - i] && !otto_pie_930x_templ_has(t, sip))
+				return -1;
+			if (pr->dip6_m.s6_addr16[7 - i] && !otto_pie_930x_templ_has(t, dip))
+				return -1;
+		}
 	}
 
 	if (ether_addr_to_u64(pr->smac_m) && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_SMAC0))
@@ -2512,7 +2535,114 @@ static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
 
 	/* TODO: Check more */
 
-	return otto_pie_find_free_slot(priv, block);
+	return 0;
+}
+
+static int otto_pie_930x_rule_del(struct otto_dsa_priv *priv, int index_from, int index_to);
+
+static bool otto_pie_930x_in6_any(const struct in6_addr *a)
+{
+	return !(a->s6_addr32[0] | a->s6_addr32[1] | a->s6_addr32[2] | a->s6_addr32[3]);
+}
+
+/* Rules are appended behind the last one of a block, so that rules added in
+ * order stay in order whatever number of rows each of them takes. Only a full
+ * tail makes a rule take a hole.
+ */
+static int otto_pie_930x_find_slot(struct otto_dsa_priv *priv, int block, int rows)
+{
+	unsigned long first = block * PIE_BLOCK_SIZE, end = first + PIE_BLOCK_SIZE;
+	unsigned long idx;
+
+	lockdep_assert_held(&priv->pie_mutex);
+
+	idx = find_last_bit(priv->pie_use_bm, end);
+	idx = (idx >= end || idx < first) ? first : idx + 1;
+	idx = round_up(idx, rows);
+	if (idx + rows <= end)
+		return idx;
+
+	for (idx = first; idx + rows <= end; idx += rows)
+		if (!test_bit(idx, priv->pie_use_bm) &&
+		    (rows == 1 || !test_bit(idx + 1, priv->pie_use_bm)))
+			return idx;
+
+	return -ENOSPC;
+}
+
+/* A rule on both IPv6 addresses takes two rows that the AND1 bit joins, row
+ * 2n with the destination and row 2n + 1 with the source. The bit, the action
+ * and the counter are those of row 2n: with the bit on the other row, or on
+ * both, a frame that matches one row alone is acted on.
+ */
+static int otto_pie_930x_rule_add_pair(struct otto_dsa_priv *priv, struct pie_rule *pr,
+				       int min_block, int max_block)
+{
+	struct pie_rule a = *pr, b = *pr;
+	int block, idx = -1, ta = -1, tb = -1, err;
+	u32 t_select;
+
+	memset(&a.sip6_m, 0, sizeof(a.sip6_m));
+	memset(&b.dip6_m, 0, sizeof(b.dip6_m));
+
+	for (block = min_block; block < max_block; block++) {
+		if (priv->pie_failed_blocks & BIT(block))
+			continue;
+		err = regmap_read(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
+		if (err)
+			return err;
+		ta = -1;
+		tb = -1;
+		for (int j = 0; j < 2; j++) {
+			int t = (t_select >> (j * 4)) & 0xf;
+
+			if (ta < 0 && !otto_pie_930x_verify_template(priv, &a, t))
+				ta = j;
+			if (tb < 0 && !otto_pie_930x_verify_template(priv, &b, t))
+				tb = j;
+		}
+		if (ta < 0 || tb < 0)
+			continue;
+		idx = otto_pie_930x_find_slot(priv, block, 2);
+		if (idx >= 0)
+			break;
+	}
+	if (block >= max_block)
+		return -EOPNOTSUPP;
+
+	set_bit(idx, priv->pie_use_bm);
+	set_bit(idx + 1, priv->pie_use_bm);
+
+	a.valid = true;
+	b.valid = true;
+	a.tid = ta;
+	b.tid = tb;
+	a.tid_m = 1;
+	b.tid_m = 1;
+	a.id = idx;
+	b.id = idx + 1;
+	a.cond_and1 = true;
+	b.no_action = true;
+
+	pr->valid = true;
+	pr->and_pair = true;
+	pr->id = idx;
+
+	/* The second row first: alone it must not act before the pair is whole */
+	err = otto_pie_930x_rule_write(priv, idx + 1, &b);
+	if (!err)
+		err = otto_pie_930x_rule_write(priv, idx, &a);
+	if (!err)
+		err = otto_pie_930x_lookup_enable(priv, idx);
+	if (err) {
+		dev_err(priv->dev, "TC rule pair programming failed: %d\n", err);
+		if (!otto_pie_930x_rule_del(priv, idx, idx + 1)) {
+			clear_bit(idx, priv->pie_use_bm);
+			clear_bit(idx + 1, priv->pie_use_bm);
+		}
+	}
+
+	return err;
 }
 
 int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
@@ -2530,6 +2660,13 @@ int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
 
 	mutex_lock(&priv->pie_mutex);
 
+	pr->and_pair = false;
+	if (pr->is_ipv6 && !otto_pie_930x_in6_any(&pr->sip6_m) &&
+	    !otto_pie_930x_in6_any(&pr->dip6_m)) {
+		err = otto_pie_930x_rule_add_pair(priv, pr, min_block, max_block);
+		goto out_unlock;
+	}
+
 	for (block = min_block; block < max_block; block++) {
 		if (priv->pie_failed_blocks & BIT(block))
 			continue;
@@ -2541,7 +2678,9 @@ int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
 			pr_debug("Testing block %d, template %d, template id %d\n", block, j, t);
 			pr_debug("%s: %08x\n",
 				 __func__, t_select);
-			idx = otto_pie_930x_verify_template(priv, pr, t, block);
+			idx = otto_pie_930x_verify_template(priv, pr, t);
+			if (!idx)
+				idx = otto_pie_930x_find_slot(priv, block, 1);
 			if (idx >= 0)
 				break;
 		}
@@ -2610,8 +2749,11 @@ void otto_pie_930x_rule_rm(struct otto_dsa_priv *priv, struct pie_rule *pr)
 
 	guard(mutex)(&priv->pie_mutex);
 
-	if (!otto_pie_930x_rule_del(priv, idx, idx))
+	if (!otto_pie_930x_rule_del(priv, idx, idx + pr->and_pair)) {
 		clear_bit(idx, priv->pie_use_bm);
+		if (pr->and_pair)
+			clear_bit(idx + 1, priv->pie_use_bm);
+	}
 }
 
 void otto_pie_930x_init(struct otto_dsa_priv *priv)
@@ -2634,17 +2776,32 @@ void otto_pie_930x_init(struct otto_dsa_priv *priv)
 	if (otto_pie_930x_rule_del(priv, 0, priv->r->n_pie_blocks * 128 - 1))
 		return;
 
-	/* Assign blocks 0-7 to VACL phase (bit = 0), blocks 8-15 to IACL (bit = 1) */
-	regmap_write(priv->map, RTL930X_PIE_BLK_PHASE_CTRL, 0xff00);
+	/* Assign blocks 0-5 to VACL phase (bit = 0), blocks 6-15 to IACL (bit = 1).
+	 * Blocks 6 and 7 hold the flower rules with IPv6 addresses. Their router
+	 * ACL needs the "DMAC is the switch" bit, which only IACL rules have.
+	 */
+	regmap_write(priv->map, RTL930X_PIE_BLK_PHASE_CTRL, 0xffc0);
 
-	/* Enable predefined templates 0, 1 for first quarter of all blocks */
-	template_selectors = 0 | (1 << 4);
-	for (int i = 0; i < priv->r->n_pie_blocks / 4; i++)
+	/* The flower rules live in the first half of the blocks, and the rule at
+	 * the lowest index wins. A rule needs all its fields in one template, so
+	 * rules that end up in blocks with different templates cannot be ordered
+	 * against each other. Give the first six blocks one pair that holds every
+	 * IPv4 and L2 rule: template 2 (DMAC, VLAN, ethertype, protocol, IPv4
+	 * addresses, L4 ports) and template 0 (DMAC, SMAC, VLAN, ethertype).
+	 */
+	template_selectors = 2 | (0 << 4);
+	for (int i = 0; i < priv->r->n_pie_blocks * 3 / 8; i++)
 		regmap_write(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(i), template_selectors);
 
-	/* Enable predefined templates 2, 3 for second quarter of all blocks */
-	template_selectors = 2 | (3 << 4);
-	for (int i = priv->r->n_pie_blocks / 4; i < priv->r->n_pie_blocks / 2; i++)
+	/* The last two are for IPv6 addresses, with the two templates of our own */
+	for (int t = RTL930X_N_FIXED_TEMPLATES; t < RTL930X_N_TEMPLATES; t++)
+		for (int i = 0; i < N_FIXED_FIELDS; i++)
+			regmap_update_bits(priv->map, RTL930X_PIE_TMPLTE_CTRL(t, i),
+					   0x3f << RTL930X_PIE_TMPLTE_FIELD_SHIFT(i),
+					   rtl930x_fixed_templates[t][i] <<
+					   RTL930X_PIE_TMPLTE_FIELD_SHIFT(i));
+	template_selectors = 5 | (6 << 4);
+	for (int i = priv->r->n_pie_blocks * 3 / 8; i < priv->r->n_pie_blocks / 2; i++)
 		regmap_write(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(i), template_selectors);
 
 	/* Enable predefined templates 0, 1 for third half of all blocks */
