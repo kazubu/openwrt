@@ -641,67 +641,136 @@ static int otto_l3_930x_host_route_write(struct otto_l3_ctrl *ctrl, int idx,
  */
 static const u8 otto_l3_930x_slot_widths[] = { 1, 2, 3, 6 };
 
-/* Return a logical slot, -ENOENT for a missing route, or -ENOSPC if full. */
-static int otto_l3_930x_find_slot(struct otto_l3_ctrl *ctrl, struct otto_l3_route *rt, bool must_exist)
+/* Reads the bucket of a route in half @t of the host table: the slots in use
+ * there and the address of its first slot. Returns the logical slot that holds
+ * the route itself, -ENOENT where none does, or a read error.
+ */
+static int otto_l3_930x_bucket_scan(struct otto_l3_ctrl *ctrl, struct otto_l3_route *rt, int t,
+				    u32 *base, u32 *occupied)
 {
 	struct otto_dsa_priv *priv = ctrl->priv;
-	int slot_width, algorithm, addr, idx, err, width;
 	struct otto_l3_route route_entry;
-	u32 hash, occupied, mask, v;
+	int algorithm, idx, err, width;
+	int found = -ENOENT;
+	u32 hash, v;
 
-	slot_width = otto_l3_930x_slot_widths[rt->attr.type & 0x3];
+	err = regmap_read(priv->map, RTL930X_L3_HOST_TBL_CTRL, &v);
+	if (err)
+		return err;
+	algorithm = (v >> (2 + t)) & 0x1;
+	hash = rt->attr.type == ROUTE_TYPE_IP6UC ?
+		otto_l3_930x_hash6(&rt->dst_ip6, algorithm) :
+		otto_l3_930x_hash4(rt->dst_ip, algorithm);
+	*base = (t << 12) | ((hash & 0x1ff) << 3);
+	*occupied = 0;
 
-	for (int t = 0; t < 2; t++) {
-		err = regmap_read(priv->map, RTL930X_L3_HOST_TBL_CTRL, &v);
+	/* Walk entry boundaries, not continuation slots: IPv6 unicast
+	 * occupies slots 0..2 or 3..5, and multicast can also span slots.
+	 * A free starting slot alone does not make the whole group free.
+	 */
+	for (int slot = 0; slot < 6; slot += width) {
+		idx = (*base / 8) * 6 + slot;
+		err = otto_l3_930x_host_route_read(ctrl, idx, &route_entry);
 		if (err)
 			return err;
-		algorithm = (v >> (2 + t)) & 0x1;
-		hash = rt->attr.type == ROUTE_TYPE_IP6UC ?
-			otto_l3_930x_hash6(&rt->dst_ip6, algorithm) :
-			otto_l3_930x_hash4(rt->dst_ip, algorithm);
-		occupied = 0;
-
-		/* Walk entry boundaries, not continuation slots: IPv6 unicast
-		 * occupies slots 0..2 or 3..5, and multicast can also span slots.
-		 * A free starting slot alone does not make the whole group free.
-		 */
-		for (int slot = 0; slot < 6; slot += width) {
-			addr = (t << 12) | ((hash & 0x1ff) << 3) | slot;
-			idx = (addr / 8) * 6 + addr % 8;
-			err = otto_l3_930x_host_route_read(ctrl, idx, &route_entry);
-			if (err)
-				return err;
-			width = route_entry.attr.valid ?
-				otto_l3_930x_slot_widths[route_entry.attr.type] : 1;
-			if (!route_entry.attr.valid) {
-				/* A single-slot entry fits in the first free slot,
-				 * so there is no need to read the rest of the bucket.
-				 */
-				if (!must_exist && slot_width == 1)
-					return (addr / 8) * 6 + addr % 8;
-				continue;
-			}
-			occupied |= ((1U << width) - 1) << slot;
-			if (!must_exist || route_entry.attr.type != rt->attr.type)
-				continue;
-			if (rt->attr.type == ROUTE_TYPE_IP4UC && route_entry.dst_ip == rt->dst_ip)
-				return idx;
-			if (rt->attr.type == ROUTE_TYPE_IP6UC &&
-			    ipv6_addr_equal(&route_entry.dst_ip6, &rt->dst_ip6))
-				return idx;
-		}
-		if (must_exist)
+		width = route_entry.attr.valid ?
+			otto_l3_930x_slot_widths[route_entry.attr.type] : 1;
+		if (!route_entry.attr.valid)
 			continue;
-		for (int slot = 0; slot + slot_width <= 6; slot += slot_width) {
-			mask = ((1U << slot_width) - 1) << slot;
-			if (occupied & mask)
+		*occupied |= ((1U << width) - 1) << slot;
+		if (route_entry.attr.type != rt->attr.type)
+			continue;
+		if (rt->attr.type == ROUTE_TYPE_IP4UC && route_entry.dst_ip == rt->dst_ip)
+			found = idx;
+		if (rt->attr.type == ROUTE_TYPE_IP6UC &&
+		    ipv6_addr_equal(&route_entry.dst_ip6, &rt->dst_ip6))
+			found = idx;
+	}
+
+	return found;
+}
+
+/* Where an entry @width slots wide goes in a bucket with the slots @occupied
+ * in use, or -ENOSPC, and how good a place that is.
+ *
+ * An IPv6 entry needs slots 0..2 or 3..5 of a bucket whole, which one IPv4
+ * entry in each takes away. So an IPv4 entry goes first where it costs no
+ * such group: next to another in a group already broken into, the fuller the
+ * better. Failing that it takes, as an IPv6 entry does, a group of the bucket
+ * that has more of them left.
+ */
+static int otto_l3_930x_bucket_pick(u32 occupied, int width, int *score)
+{
+	int groups = !(occupied & 0x7) + !(occupied & 0x38);
+	int slot = -ENOSPC;
+	u32 group, mask;
+
+	*score = 0;
+
+	if (width == 1) {
+		for (int g = 0; g < 2; g++) {
+			group = (occupied >> (3 * g)) & 0x7;
+			if (!group || group == 0x7 || 2 + hweight32(group) <= *score)
 				continue;
-			addr = (t << 12) | ((hash & 0x1ff) << 3) | slot;
-			return (addr / 8) * 6 + addr % 8;
+			*score = 2 + hweight32(group);
+			slot = 3 * g + ffz(group);
 		}
 	}
 
-	return must_exist ? -ENOENT : -ENOSPC;
+	if (slot < 0 && (width == 1 || width == 3) && groups) {
+		*score = groups;
+		slot = occupied & 0x7 ? 3 : 0;
+	}
+
+	/* The multicast widths, which the driver does not write: first fit */
+	for (int at = 0; slot < 0 && width != 1 && width != 3 && at + width <= 6; at += width) {
+		mask = ((1U << width) - 1) << at;
+		if (occupied & mask)
+			continue;
+		*score = 1;
+		slot = at;
+	}
+
+	return slot;
+}
+
+/* Return a logical slot, -ENOENT for a missing route, or -ENOSPC if full.
+ *
+ * An address has one bucket of six slots in each half of the table, under a
+ * hash of its own, and the hardware looks both up, so a new entry may go into
+ * either. It goes where otto_l3_930x_bucket_pick() finds the better place,
+ * which keeps the two halves evenly filled: filling the first before the
+ * second leaves far more addresses with both their buckets full.
+ */
+static int otto_l3_930x_find_slot(struct otto_l3_ctrl *ctrl, struct otto_l3_route *rt, bool must_exist)
+{
+	int slot_width = otto_l3_930x_slot_widths[rt->attr.type & 0x3];
+	int best_t = -1, best_slot = 0, best = 0, found, slot, score;
+	u32 base[2], occupied[2];
+
+	for (int t = 0; t < 2; t++) {
+		found = otto_l3_930x_bucket_scan(ctrl, rt, t, &base[t], &occupied[t]);
+		if (found >= 0 && must_exist)
+			return found;
+		if (found < 0 && found != -ENOENT)
+			return found;
+	}
+	if (must_exist)
+		return -ENOENT;
+
+	for (int t = 0; t < 2; t++) {
+		slot = otto_l3_930x_bucket_pick(occupied[t], slot_width, &score);
+		if (slot < 0 || score <= best)
+			continue;
+		best = score;
+		best_t = t;
+		best_slot = slot;
+	}
+
+	if (best_t < 0)
+		return -ENOSPC;
+
+	return (base[best_t] / 8) * 6 + best_slot;
 }
 
 /*
