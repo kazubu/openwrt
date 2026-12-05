@@ -5408,6 +5408,68 @@ static int otto_l3_neigh_routes_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(otto_l3_neigh_routes);
 
+/* What the routes take of each table, next to what the table holds: one
+ * "name used size" line each, a dash for a count that has no limit of its own.
+ * Counted from what the driver has programmed, not read back.
+ */
+static int otto_l3_usage_show(struct seq_file *m, void *unused)
+{
+	u32 host[2] = {}, prefix[2] = {}, neigh[2] = {}, fwd = 0;	/* [1]: IPv6 */
+	u32 intfs = 0, dmacs = 0, switch_macs = 0;
+	struct otto_l3_ctrl *ctrl = m->private;
+	struct otto_l3_route *r;
+
+	mutex_lock(&ctrl->resource_lock);
+	list_for_each_entry(r, &ctrl->routes_list, list) {
+		bool v6 = r->attr.type == ROUTE_TYPE_IP6UC;
+
+		if (r->neigh)
+			neigh[v6]++;
+		if (r->hw_forward)
+			fwd++;
+		if (r->is_host_route) {
+			if (r->attr.valid && !otto_l3_host_shadowed(ctrl, r))
+				host[v6]++;
+		} else if (r->row >= FIRST_PREFIX_ROW) {
+			prefix[v6]++;
+		}
+	}
+	for (int i = 0; i < MAX_SMACS; i++)
+		intfs += !!ctrl->intf_refs[i];
+	for (int i = 0; ctrl->dmac_refs && i < MAX_DMACS; i++)
+		dmacs += !!ctrl->dmac_refs[i];
+	for (int i = 0; i < MAX_SWITCH_MACS; i++)
+		switch_macs += !!ctrl->switch_mac_refs[i];
+
+	seq_puts(m, "RESOURCE USED SIZE\n");
+	seq_printf(m, "host_slots %u %u\n", host[0] + 3 * host[1], 2 * 512 * 6);
+	seq_printf(m, "host_routes %u %u\n",
+		   bitmap_weight(ctrl->host_route_use_bm, MAX_HOST_ROUTES), MAX_HOST_ROUTES);
+	seq_printf(m, "host_routes_ipv4 %u -\n", host[0]);
+	seq_printf(m, "host_routes_ipv6 %u -\n", host[1]);
+	seq_printf(m, "prefix_rows %u %u\n", prefix[0] + V6_PREFIX_ROWS * prefix[1],
+		   MAX_ROUTES - FIRST_PREFIX_ROW);
+	seq_printf(m, "prefix_routes_ipv4 %u -\n", prefix[0]);
+	seq_printf(m, "prefix_routes_ipv6 %u -\n", prefix[1]);
+	seq_printf(m, "neigh_routes %u %u\n", neigh[0] + neigh[1],
+		   min_t(u32, READ_ONCE(ctrl->neigh_max), MAX_HOST_ROUTES));
+	seq_printf(m, "neigh_routes_ipv4 %u -\n", neigh[0]);
+	seq_printf(m, "neigh_routes_ipv6 %u -\n", neigh[1]);
+	seq_printf(m, "next_hops %u %u\n", fwd, MAX_ROUTES + MAX_HOST_ROUTES);
+	seq_printf(m, "egress_interfaces %u %u\n", intfs, MAX_SMACS);
+	if (ctrl->dmac_refs)
+		seq_printf(m, "dmac_entries %u %u\n", dmacs, MAX_DMACS);
+	if (ctrl->cfg->smac_per_route)
+		seq_printf(m, "switch_macs %u %u\n", switch_macs, MAX_SWITCH_MACS);
+	seq_printf(m, "router_macs %u %u\n",
+		   bitmap_weight(ctrl->router_mac_bm, MAX_ROUTER_MACS), MAX_ROUTER_MACS);
+	seq_printf(m, "host_moves %u -\n", ctrl->host_moves);
+	mutex_unlock(&ctrl->resource_lock);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(otto_l3_usage);
+
 /* A debugfs tree of its own rather than a subtree of the "rtl838x" directory
  * otto_debugfs.c creates: otto_l3_probe() runs before the init there, so
  * priv->dbgfs_dir does not exist yet at this point. A second switch in one
@@ -5454,6 +5516,7 @@ static void otto_l3_930x_dbgfs_init(struct otto_l3_ctrl *ctrl)
 	debugfs_create_file("router_macs", 0400, root, ctrl, &otto_l3_router_mac_fops);
 	debugfs_create_file("clear_route_hits", 0200, root, ctrl, &otto_l3_930x_clear_hit_fops);
 	debugfs_create_u32("host_moves", 0400, root, &ctrl->host_moves);
+	debugfs_create_file("usage", 0400, root, ctrl, &otto_l3_usage_fops);
 	debugfs_create_u32("neigh_routes_max", 0600, root, &ctrl->neigh_max);
 	debugfs_create_u32("neigh_routes_min", 0600, root, &ctrl->neigh_min);
 	debugfs_create_file("neigh_routes", 0400, root, ctrl, &otto_l3_neigh_routes_fops);
