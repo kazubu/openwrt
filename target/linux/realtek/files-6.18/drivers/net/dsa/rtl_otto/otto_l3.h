@@ -94,6 +94,7 @@ struct otto_l3_route {
 	int prefix_len;			/* Network prefix len of the destination net */
 	bool is_host_route;
 	bool replaced;			/* torn down for a route to the same destination */
+	bool neigh;			/* made for a neighbour on a connected net, no FIB entry */
 	int id;				/* ID number of this route */
 	int row;			/* Row it occupies in the prefix route table */
 	bool row_reserved;		/* Placed prefix row without a confirmed write */
@@ -179,6 +180,8 @@ struct otto_l3_ctrl {
 	struct notifier_block ne_nb;
 	struct notifier_block nd_nb;
 	struct delayed_work resync_work;
+	u32 neigh_max;			/* neighbour routes of both families together */
+	u32 neigh_min;			/* of them, kept for each family */
 	unsigned int resync_delay;
 	bool resync_wanted;
 	struct list_head routes_list;

@@ -86,6 +86,7 @@
 #include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
+#include <net/addrconf.h>
 #include <net/arp.h>
 #include <net/fib_notifier.h>
 #include <net/ip6_fib.h>
@@ -152,6 +153,7 @@ struct otto_l3_net_event_work {
 	struct in6_addr gw_addr;
 	int ifindex;
 	bool valid;
+	bool onlink;	/* a unicast address of a net the device is connected to */
 	u8 type;
 };
 
@@ -1840,6 +1842,16 @@ static void otto_l3_fib4_trap_report(struct otto_l3_ctrl *ctrl, struct otto_l3_r
  * before main: while an address is the switch's own, the entry is the local
  * route's, and a host route from main for that address keeps out of it.
  */
+static bool otto_l3_host_same_dst(const struct otto_l3_route *a, const struct otto_l3_route *b)
+{
+	if (a->attr.type != b->attr.type)
+		return false;
+	if (a->attr.type == ROUTE_TYPE_IP6UC)
+		return ipv6_addr_equal(&a->dst_ip6, &b->dst_ip6);
+
+	return a->dst_ip == b->dst_ip;
+}
+
 static bool otto_l3_host_shadowed(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r)
 {
 	struct otto_l3_route *q;
@@ -1849,7 +1861,7 @@ static bool otto_l3_host_shadowed(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 
 	list_for_each_entry(q, &ctrl->routes_list, list)
 		if (q != r && q->is_host_route && q->tb_id == RT_TABLE_LOCAL &&
-		    q->attr.type == r->attr.type && q->dst_ip == r->dst_ip)
+		    otto_l3_host_same_dst(q, r))
 			return true;
 
 	return false;
@@ -1865,8 +1877,7 @@ static void otto_l3_host_unshadow(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 
 	list_for_each_entry(q, &ctrl->routes_list, list) {
 		if (q == r || !q->is_host_route || q->tb_id == RT_TABLE_LOCAL ||
-		    q->attr.type != r->attr.type || q->dst_ip != r->dst_ip ||
-		    !q->attr.valid)
+		    !otto_l3_host_same_dst(q, r) || !q->attr.valid)
 			continue;
 
 		slot = ctrl->cfg->find_slot(ctrl, q, false);
@@ -1956,7 +1967,8 @@ static int otto_l3_route_install(struct otto_l3_ctrl *ctrl, struct otto_l3_route
 		if (slot == -ENOENT)
 			slot = ctrl->cfg->find_slot(ctrl, r, false);
 		if (slot == -ENOSPC)
-			dev_err(ctrl->dev, "no slot for host route %pI4\n", &r->dst_ip);
+			dev_err_ratelimited(ctrl->dev, "no slot for host route %s\n",
+					    otto_l3_route_dst(r, dst, sizeof(dst)));
 		if (slot < 0)
 			return slot;
 
@@ -2929,9 +2941,9 @@ static void otto_l3_route_remove(struct otto_l3_ctrl *ctrl, struct otto_l3_route
 			dev_dbg(ctrl->dev, "Got id for host route: %d\n", id);
 			r->attr.valid = false;
 			ctrl->cfg->host_route_write(ctrl, id, r);
-		} else {
-			dev_err(ctrl->dev, "Host route %pI4 was not in hardware\n",
-				&r->dst_ip);
+		} else if (r->attr.valid) {
+			dev_err(ctrl->dev, "Host route %s was not in hardware\n",
+				otto_l3_route_dst(r, dst, sizeof(dst)));
 		}
 
 		if (r->tb_id == RT_TABLE_LOCAL && !r->replaced)
@@ -4281,15 +4293,130 @@ static int otto_l3_fib_notifier(struct notifier_block *this, unsigned long event
 	return NOTIFY_DONE;
 }
 
+/* Neighbour routes are host entries of either family and draw on one pool,
+ * which leaves some of the MAX_HOST_ROUTES ids to the /32 and /128 routes of
+ * the FIB. Neither family can take the whole of it: each has a part of the
+ * pool that the other does not use. Both numbers can be set while running,
+ * neigh_routes_max and neigh_routes_min in debugfs; a lower one takes no
+ * route out, it only keeps new ones from coming. An IPv6 entry takes three
+ * of the six slots of a bucket: one whose buckets are full in both halves of
+ * the table gets no entry either. A neighbour left out is forwarded to by
+ * the CPU, and gets its route on a later event once there is room.
+ */
+#define OTTO_L3_NEIGH_MAX	(MAX_HOST_ROUTES - 128)
+#define OTTO_L3_NEIGH_MIN	128
+
+static bool otto_l3_neigh_route_room(struct otto_l3_ctrl *ctrl, u8 type)
+{
+	u32 max = min_t(u32, READ_ONCE(ctrl->neigh_max), MAX_HOST_ROUTES);
+	u32 kept = READ_ONCE(ctrl->neigh_min);
+	u32 own = 0, other = 0;
+	struct otto_l3_route *q;
+
+	list_for_each_entry(q, &ctrl->routes_list, list) {
+		if (!q->neigh)
+			continue;
+		if (q->attr.type == type)
+			own++;
+		else
+			other++;
+	}
+
+	/* What the other family has not used of its part stays free */
+	return own + max(other, kept) < max;
+}
+
+/* A host on a connected net has no route of its own: the kernel reaches it
+ * through the route of the net, which names no gateway, so that row only
+ * traps and the CPU forwards every packet. Once the host is a neighbour,
+ * give it what "ip route add HOST via HOST" would: a host route whose
+ * gateway is the host itself, which forwards like any route to a resolved
+ * gateway. It goes with the neighbour, and a FIB route for the same
+ * destination takes its place as it would any other route's.
+ */
+static void otto_l3_neigh_route_sync(struct otto_l3_ctrl *ctrl,
+				     struct otto_l3_net_event_work *nw)
+{
+	bool v4 = nw->type == ROUTE_TYPE_IP4UC;
+	u32 dst = ntohl(nw->gw_addr.s6_addr32[3]);
+	int plen = v4 ? 32 : 128, vlan;
+	struct otto_l3_route *route;
+	struct net_device *ndev;
+
+	if (!ctrl->cfg->use_l3_tables || !ctrl->cfg->host_route_write)
+		return;
+
+	route = otto_l3_route_find(ctrl, RT_TABLE_MAIN, nw->type, dst, &nw->gw_addr, plen);
+	if (!nw->valid) {
+		if (route && route->neigh)
+			otto_l3_route_teardown(ctrl, route);
+		return;
+	}
+	if (route || !nw->onlink)
+		return;
+
+	if (!otto_l3_neigh_route_room(ctrl, nw->type))
+		return;
+
+	ndev = __dev_get_by_index(&init_net, nw->ifindex);
+	if (!ndev || otto_l3_port_dev_lower_find(ndev, ctrl) < 0)
+		return;
+	vlan = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : 0;
+
+	route = otto_l3_route_alloc(ctrl, &nw->gw_addr, ROUTE_HOST);
+	if (!route)
+		return;
+
+	route->neigh = true;
+	if (v4)
+		route->dst_ip = dst;
+	else
+		route->dst_ip6 = nw->gw_addr;
+	route->prefix_len = plen;
+	route->tb_id = RT_TABLE_MAIN;
+	route->attr.type = nw->type;
+	route->fib_type = RTN_UNICAST;
+	route->nh.rvid = vlan;
+	route->gw_ifindex = ndev->ifindex;
+
+	if (ctrl->cfg->set_router_mac) {
+		u64 mac = ether_addr_to_u64(ndev->dev_addr);
+
+		if (otto_l3_router_mac_get(ctrl, ndev))
+			goto out_teardown;
+
+		route->nh.if_id = otto_l3_alloc_egress_intf(ctrl, mac, vlan, ROUTE_MTU_ID);
+		if (route->nh.if_id < 0)
+			goto out_teardown;
+	}
+
+	route->attr.action = ROUTE_ACT_TRAP2CPU;
+	route->attr.valid = true;
+	if (otto_l3_route_install(ctrl, route)) {
+		route->attr.valid = false;
+		goto out_teardown;
+	}
+
+	otto_l3_route_update_hw(ctrl, route, nw->mac);
+	return;
+
+out_teardown:
+	otto_l3_route_teardown(ctrl, route);
+}
+
 static void otto_l3_net_event_work_do(struct work_struct *work)
 {
 	struct otto_l3_net_event_work *net_work =
 		container_of(work, struct otto_l3_net_event_work, work);
 
+	/* A neighbour route takes what a FIB route does, in the same order */
+	rtnl_lock();
 	mutex_lock(&net_work->ctrl->resource_lock);
 	otto_l3_nexthop_update(net_work->ctrl, net_work->type, net_work->ifindex,
 			       &net_work->gw_addr, net_work->mac, net_work->valid);
+	otto_l3_neigh_route_sync(net_work->ctrl, net_work);
 	mutex_unlock(&net_work->ctrl->resource_lock);
+	rtnl_unlock();
 
 	kfree(net_work);
 }
@@ -4352,12 +4479,27 @@ static int otto_l3_netevent_notifier(struct notifier_block *this, unsigned long 
 		read_unlock_bh(&n->lock);
 		net_work->ifindex = dev->ifindex;
 		if (n->tbl == &arp_tbl) {
+			struct in_device *in_dev;
+
 			ipv6_addr_set_v4mapped(*(__be32 *)n->primary_key,
 					       &net_work->gw_addr);
 			net_work->type = ROUTE_TYPE_IP4UC;
+
+			rcu_read_lock();
+			in_dev = __in_dev_get_rcu(dev);
+			net_work->onlink = n->type == RTN_UNICAST && in_dev &&
+				inet_addr_onlink(in_dev, *(__be32 *)n->primary_key, 0);
+			rcu_read_unlock();
 		} else {
 			net_work->gw_addr = *(struct in6_addr *)n->primary_key;
 			net_work->type = ROUTE_TYPE_IP6UC;
+#if IS_REACHABLE(CONFIG_IPV6)
+			net_work->onlink =
+				!(ipv6_addr_type(&net_work->gw_addr) &
+				  (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST |
+				   IPV6_ADDR_LOOPBACK)) &&
+				ipv6_chk_prefix(&net_work->gw_addr, dev);
+#endif
 		}
 
 		dev_dbg(ctrl->dev, "updating neighbour on port %d, mac %016llx\n",
@@ -4944,6 +5086,32 @@ static void otto_l3_dbgfs_remove(void *data)
 
 #define OTTO_L3_DBG_ROOT_DIR	"realtek_otto_l3"
 
+/* How many neighbour routes each family holds, and the limits they are under */
+static int otto_l3_neigh_routes_show(struct seq_file *m, void *unused)
+{
+	struct otto_l3_ctrl *ctrl = m->private;
+	u32 v4 = 0, v6 = 0;
+	struct otto_l3_route *r;
+
+	mutex_lock(&ctrl->resource_lock);
+	list_for_each_entry(r, &ctrl->routes_list, list) {
+		if (!r->neigh)
+			continue;
+		if (r->attr.type == ROUTE_TYPE_IP4UC)
+			v4++;
+		else
+			v6++;
+	}
+	mutex_unlock(&ctrl->resource_lock);
+
+	seq_printf(m, "ipv4 %u\nipv6 %u\nmax %u\nmin %u\n", v4, v6,
+		   min_t(u32, READ_ONCE(ctrl->neigh_max), MAX_HOST_ROUTES),
+		   READ_ONCE(ctrl->neigh_min));
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(otto_l3_neigh_routes);
+
 /* A debugfs tree of its own rather than a subtree of the "rtl838x" directory
  * otto_debugfs.c creates: otto_l3_probe() runs before the init there, so
  * priv->dbgfs_dir does not exist yet at this point. A second switch in one
@@ -4989,6 +5157,9 @@ static void otto_l3_930x_dbgfs_init(struct otto_l3_ctrl *ctrl)
 	debugfs_create_file("nexthops", 0400, root, ctrl, &otto_l3_930x_nexthop_fops);
 	debugfs_create_file("router_macs", 0400, root, ctrl, &otto_l3_router_mac_fops);
 	debugfs_create_file("clear_route_hits", 0200, root, ctrl, &otto_l3_930x_clear_hit_fops);
+	debugfs_create_u32("neigh_routes_max", 0600, root, &ctrl->neigh_max);
+	debugfs_create_u32("neigh_routes_min", 0600, root, &ctrl->neigh_min);
+	debugfs_create_file("neigh_routes", 0400, root, ctrl, &otto_l3_neigh_routes_fops);
 }
 
 const struct otto_l3_config otto_l3_838x_cfg = {
@@ -5183,6 +5354,8 @@ int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 	/* Until the FIB notifier is in place there is nothing to replay */
 	INIT_DELAYED_WORK(&ctrl->resync_work, otto_l3_resync_work_do);
 	disable_delayed_work(&ctrl->resync_work);
+	ctrl->neigh_max = OTTO_L3_NEIGH_MAX;
+	ctrl->neigh_min = OTTO_L3_NEIGH_MIN;
 
 	match = of_match_node(otto_l3_of_ids, dev->of_node);
 	if (!match)
