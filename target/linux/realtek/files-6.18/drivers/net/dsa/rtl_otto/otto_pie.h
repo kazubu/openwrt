@@ -6,6 +6,7 @@
 #include <linux/types.h>
 
 /* PIE actions */
+#define PIE_ACT_PERMIT		0
 #define PIE_ACT_COPY_TO_PORT	2
 #define PIE_ACT_REDIRECT_TO_PORT 4
 #define PIE_ACT_ROUTE_UC	6

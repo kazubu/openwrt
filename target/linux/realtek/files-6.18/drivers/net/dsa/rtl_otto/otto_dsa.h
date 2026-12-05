@@ -620,6 +620,13 @@ struct otto_dsa_priv {
 	bool eee_enabled;
 	unsigned long mc_group_bm[MAX_MC_GROUPS >> 5];
 	struct rhashtable tc_ht;
+	/** @tc_flow_list: Offloaded flower rules, in the order the hardware has to match them */
+	struct list_head tc_flow_list;
+	u64 tc_flow_seq;
+	/** @tc_indr_list: Bridge and VLAN devices with a flower block bound to the switch */
+	struct list_head tc_indr_list;
+	bool tc_indr_registered;
+	struct dentry *tc_dbgfs;
 	bool tc_initialized;
 	struct mutex tc_flow_lock;	/* Serializes tc flower add/del/stats */
 	unsigned long pie_use_bm[MAX_PIE_ENTRIES >> 5];

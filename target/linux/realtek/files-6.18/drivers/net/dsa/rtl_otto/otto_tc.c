@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <net/dsa.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/if_bridge.h>
+#include <linux/if_vlan.h>
+#include <linux/inetdevice.h>
+#include <net/ipv6.h>
 #include <linux/math64.h>
 #include <linux/netdevice.h>
 #include <linux/regmap.h>
@@ -21,10 +26,39 @@ struct rtl83xx_flow {
 	unsigned long cookie;
 	struct rhash_head node;
 	struct rcu_head rcu_head;
+	struct list_head list;
 	struct otto_dsa_priv *priv;
 	struct pie_rule rule;
 	u32 flags;
+	u32 prio;
+	u64 seq;
+	/* packets counted before the rule last moved to another index */
+	u32 pending_pkts;
 };
+
+/* What a flower rule is bound to. A rule on a port matches the frames that
+ * come in on it. A rule on the bridge matches on every port, a VLAN ACL when
+ * it names a VLAN. A rule on a VLAN device of the bridge is a router ACL: it
+ * matches the frames of that VLAN that are addressed to the device's MAC,
+ * the ones the switch routes or takes itself.
+ */
+struct otto_tc_bind {
+	int port;		/* ingress port, -1 for any */
+	int vid;		/* VLAN, -1 for none */
+	const u8 *dmac;		/* destination MAC, NULL for none */
+};
+
+struct otto_tc_indr {
+	struct list_head list;
+	struct otto_dsa_priv *priv;
+	struct net_device *dev;
+	struct flow_block *block;	/* tc and nftables each bring their own */
+	int vid;
+	bool router;
+	u8 mac[ETH_ALEN];
+};
+
+static LIST_HEAD(otto_tc_indr_block_cb_list);
 
 #define RTL930X_BANDWIDTH_CTRL_EGRESS(port)	(0x7660 + (port * 16))
 #define RTL930X_BANDWIDTH_CTRL_INGRESS(port)	(0x8068 + (port * 4))
@@ -151,8 +185,10 @@ static int otto_tc_parse_flow_rule(struct otto_dsa_priv *priv,
 
 		dev_dbg(priv->dev, "match VLAN\n");
 		flow_rule_match_vlan(rule, &match);
-		if (match.mask->vlan_priority || match.mask->vlan_dei ||
-		    match.mask->vlan_eth_type)
+		/* cls_flower fills vlan_eth_type for every rule with a VLAN:
+		 * it says nothing the protocol of the rule does not.
+		 */
+		if (match.mask->vlan_priority || match.mask->vlan_dei)
 			return -EOPNOTSUPP;
 		/* cls_flower sets a full vlan_tpid mask for every VLAN-ethertype
 		 * rule; only reject a TPID the PIE cannot match on.
@@ -226,6 +262,7 @@ static int otto_tc_validate_flow_actions(struct flow_rule *rule)
 		count++;
 		switch (act->id) {
 		case FLOW_ACTION_DROP:
+		case FLOW_ACTION_ACCEPT:
 			drop = true;
 			break;
 		case FLOW_ACTION_TRAP:
@@ -284,7 +321,12 @@ static int otto_tc_add_flow(struct otto_dsa_priv *priv, struct flow_cls_offload 
 	if (flow_rule_match_has_control_flags(rule, f->common.extack))
 		return -EOPNOTSUPP;
 
-	if (!flow_action_hw_stats_check(&rule->action, f->common.extack,
+	/* nftables does not ask for a kind of statistics and leaves the field
+	 * at zero, which the check takes for a caller's mistake.
+	 */
+	if (flow_action_has_entries(&rule->action) &&
+	    flow_action_first_entry_get(&rule->action)->hw_stats &&
+	    !flow_action_hw_stats_check(&rule->action, f->common.extack,
 					FLOW_ACTION_HW_STATS_IMMEDIATE_BIT))
 		return -EOPNOTSUPP;
 
@@ -304,6 +346,17 @@ static int otto_tc_add_flow(struct otto_dsa_priv *priv, struct flow_cls_offload 
 			otto_tc_flow_bypass_all(flow);
 			return 0;
 
+		case FLOW_ACTION_ACCEPT:
+			/* A permit: the rule only keeps the ones after it from
+			 * matching, which the lookup does for the rules of its
+			 * block. Only RTL930x keeps its rules in order.
+			 */
+			if (priv->family_id != RTL9300_FAMILY_ID)
+				return -EOPNOTSUPP;
+			dev_dbg(priv->dev, "action ACCEPT\n");
+			flow->rule.fwd_sel = true;
+			flow->rule.fwd_act = PIE_ACT_PERMIT;
+			return 0;
 		case FLOW_ACTION_TRAP:
 			dev_dbg(priv->dev, "action TRAP\n");
 			flow->rule.fwd_sel = true;
@@ -399,6 +452,11 @@ static const struct rhashtable_params tc_ht_params = {
 	.automatic_shrinking = true,
 };
 
+static int otto_tc_indr_setup_cb(struct net_device *dev, struct Qdisc *sch, void *cb_priv,
+				 enum tc_setup_type type, void *type_data, void *data,
+				 void (*cleanup)(struct flow_block_cb *block_cb));
+static void otto_tc_indr_release(void *cb_priv);
+
 #define OTTO_TC_DROPS_POLL_INTERVAL	msecs_to_jiffies(50)
 
 static void otto_tc_drops_poll(struct work_struct *work)
@@ -416,6 +474,144 @@ static void otto_tc_drops_poll(struct work_struct *work)
 		queue_delayed_work(priv->wq, &priv->drops_work, OTTO_TC_DROPS_POLL_INTERVAL);
 }
 
+static int otto_tc_mask6_len(const struct in6_addr *mask)
+{
+	int len = 0;
+
+	for (int i = 0; i < ARRAY_SIZE(mask->s6_addr); i++)
+		len += hweight8(mask->s6_addr[i]);
+
+	return len;
+}
+
+/* debugfs: the flower rules as the hardware holds them, in matching order */
+static int otto_tc_rules_show(struct seq_file *m, void *v)
+{
+	struct otto_dsa_priv *priv = m->private;
+	struct rtl83xx_flow *flow;
+
+	seq_puts(m, "IDX PREF PORT VLAN DMAC SMAC TYPE PROTO SRC DST SPORT DPORT ACTION PACKETS\n");
+
+	guard(mutex)(&priv->tc_flow_lock);
+
+	if (!priv->tc_initialized)
+		return 0;
+
+	list_for_each_entry(flow, &priv->tc_flow_list, list) {
+		static const char * const types[] = { "arp", "l2", "ip4", "ip6" };
+		static const char * const l4[] = { "udp", "tcp", "icmp", "igmp" };
+		struct pie_rule *pr = &flow->rule;
+		struct in6_addr a6, m6;
+		u32 pkts = flow->pending_pkts;
+		u32 prio = flow->prio;
+		__be32 a4;
+
+		if (pr->id < 0)
+			continue;
+
+		/* tc keeps the preference in the upper half, nftables has the chain priority */
+		if (prio > 0xffff)
+			prio >>= 16;
+		seq_printf(m, "%d %u ", pr->id, prio);
+
+		if (pr->spn_m)
+			seq_printf(m, "%d ", pr->spn);
+		else
+			seq_puts(m, "any ");
+
+		if (pr->itag_m)
+			seq_printf(m, "%d ", pr->itag & VLAN_VID_MASK);
+		else
+			seq_puts(m, "- ");
+
+		if (!is_zero_ether_addr(pr->dmac_m))
+			seq_printf(m, "%pM ", pr->dmac);
+		else if (pr->dmac_hit_sw_m)
+			seq_puts(m, "router ");
+		else
+			seq_puts(m, "- ");
+
+		if (!is_zero_ether_addr(pr->smac_m))
+			seq_printf(m, "%pM ", pr->smac);
+		else
+			seq_puts(m, "- ");
+
+		if (pr->frame_type_m)
+			seq_printf(m, "%s ", types[pr->frame_type & 3]);
+		else
+			seq_puts(m, "any ");
+
+		if (pr->frame_type_l4_m)
+			seq_printf(m, "%s ", l4[pr->frame_type_l4 & 3]);
+		else
+			seq_puts(m, "- ");
+
+		if (pr->is_ipv6) {
+			a6 = pr->sip6;
+			m6 = pr->sip6_m;
+			if (!ipv6_addr_any(&m6))
+				seq_printf(m, "%pI6c/%d ", &a6, otto_tc_mask6_len(&m6));
+			else
+				seq_puts(m, "- ");
+			a6 = pr->dip6;
+			m6 = pr->dip6_m;
+			if (!ipv6_addr_any(&m6))
+				seq_printf(m, "%pI6c/%d ", &a6, otto_tc_mask6_len(&m6));
+			else
+				seq_puts(m, "- ");
+		} else {
+			a4 = (__force __be32)pr->sip;
+			if (pr->sip_m)
+				seq_printf(m, "%pI4/%d ", &a4,
+					   inet_mask_len((__force __be32)pr->sip_m));
+			else
+				seq_puts(m, "- ");
+			a4 = (__force __be32)pr->dip;
+			if (pr->dip_m)
+				seq_printf(m, "%pI4/%d ", &a4,
+					   inet_mask_len((__force __be32)pr->dip_m));
+			else
+				seq_puts(m, "- ");
+		}
+
+		if (pr->sport_m)
+			seq_printf(m, "%u ", ntohs((__force __be16)pr->sport));
+		else
+			seq_puts(m, "- ");
+
+		if (pr->dport_m)
+			seq_printf(m, "%u ", ntohs((__force __be16)pr->dport));
+		else
+			seq_puts(m, "- ");
+
+		if (pr->drop)
+			seq_puts(m, "drop ");
+		else if (pr->mir_sel)
+			seq_puts(m, "mirror ");
+		else if (pr->fwd_sel && pr->fwd_act == PIE_ACT_PERMIT)
+			seq_puts(m, "permit ");
+		else if (pr->fwd_sel && pr->fwd_act == PIE_ACT_REDIRECT_TO_PORT &&
+			 pr->fwd_data == priv->r->cpu_port)
+			seq_puts(m, "trap ");
+		else if (pr->fwd_sel && pr->fwd_act == PIE_ACT_REDIRECT_TO_PORT)
+			seq_printf(m, "redirect:%d ", pr->fwd_data);
+		else if (pr->fwd_sel && pr->fwd_act == PIE_ACT_COPY_TO_PORT)
+			seq_printf(m, "copy:%d ", pr->fwd_data);
+		else
+			seq_puts(m, "other ");
+
+		if (pr->packet_cntr >= 0 && priv->r->packet_cntr_read) {
+			mutex_lock(&priv->reg_mutex);
+			pkts += priv->r->packet_cntr_read(priv, pr->packet_cntr);
+			mutex_unlock(&priv->reg_mutex);
+		}
+		seq_printf(m, "%u\n", pkts);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(otto_tc_rules);
+
 int otto_tc_init(struct otto_dsa_priv *priv)
 {
 	int err;
@@ -428,8 +624,22 @@ int otto_tc_init(struct otto_dsa_priv *priv)
 		return err;
 
 	mutex_init(&priv->tc_flow_lock);
+	INIT_LIST_HEAD(&priv->tc_flow_list);
+	INIT_LIST_HEAD(&priv->tc_indr_list);
 	INIT_DELAYED_WORK(&priv->drops_work, otto_tc_drops_poll);
 	priv->tc_initialized = true;
+
+	priv->tc_dbgfs = debugfs_create_dir("realtek_otto_acl", NULL);
+	debugfs_create_file("rules", 0400, priv->tc_dbgfs, priv, &otto_tc_rules_fops);
+
+	/* Rules on the bridge and its VLAN devices need the rules in order */
+	if (priv->family_id == RTL9300_FAMILY_ID && priv->r->pie_cls_flower) {
+		err = flow_indr_dev_register(otto_tc_indr_setup_cb, priv);
+		if (err)
+			dev_warn(priv->dev, "no flower offload on bridge and VLAN devices: %d\n", err);
+		else
+			priv->tc_indr_registered = true;
+	}
 
 	return 0;
 }
@@ -461,6 +671,7 @@ static void otto_tc_flow_free(void *ptr, void *arg)
 	struct rtl83xx_flow *flow = ptr;
 	struct otto_dsa_priv *priv = arg;
 
+	list_del(&flow->list);
 	priv->r->pie_rule_rm(priv, &flow->rule);
 	otto_tc_packet_cntr_put(priv, flow->rule.packet_cntr);
 	if (flow->rule.mir_sel)
@@ -479,6 +690,14 @@ void otto_tc_cleanup(struct otto_dsa_priv *priv)
 
 	cancel_delayed_work_sync(&priv->drops_work);
 
+	debugfs_remove_recursive(priv->tc_dbgfs);
+	priv->tc_dbgfs = NULL;
+
+	if (priv->tc_indr_registered) {
+		flow_indr_dev_unregister(otto_tc_indr_setup_cb, priv, otto_tc_indr_release);
+		priv->tc_indr_registered = false;
+	}
+
 	/* Hold tc_flow_lock like the add/del/stats callbacks do: any
 	 * callback that slipped in before teardown must finish before the
 	 * table and rules are torn down, otherwise it can walk a half-freed
@@ -493,8 +712,93 @@ void otto_tc_cleanup(struct otto_dsa_priv *priv)
 	mutex_destroy(&priv->tc_flow_lock);
 }
 
+/* Put the flow where its priority has it in the list, behind the flows of
+ * the same priority that came before it.
+ */
+static void otto_tc_flow_link(struct otto_dsa_priv *priv, struct rtl83xx_flow *flow)
+{
+	struct rtl83xx_flow *pos;
+
+	list_for_each_entry(pos, &priv->tc_flow_list, list) {
+		if (pos->prio > flow->prio) {
+			list_add_tail(&flow->list, &pos->list);
+			return;
+		}
+	}
+	list_add_tail(&flow->list, &priv->tc_flow_list);
+}
+
+/* Blocks 0-5 share one pair of templates, see otto_pie_930x_init() */
+static int otto_tc_flow_region(const struct rtl83xx_flow *flow)
+{
+	return flow->rule.id / PIE_BLOCK_SIZE >= 6;
+}
+
+/* The rule at the lowest index wins, and a new rule takes the first free
+ * index of the first block whose template holds its fields. True when the
+ * rules of every block follow each other the way the list has them. Rules in
+ * blocks of different templates have no order between them.
+ */
+static bool otto_tc_flows_ordered(struct otto_dsa_priv *priv)
+{
+	struct rtl83xx_flow *flow, *next;
+
+	list_for_each_entry(flow, &priv->tc_flow_list, list) {
+		next = flow;
+		list_for_each_entry_continue(next, &priv->tc_flow_list, list) {
+			if (flow->rule.id < 0 || next->rule.id < 0)
+				continue;
+			if (next->rule.id < flow->rule.id &&
+			    otto_tc_flow_region(next) == otto_tc_flow_region(flow))
+				return false;
+		}
+	}
+
+	return true;
+}
+
+/* Take every rule out and write them back in the order of the list. Until
+ * the last one is back, frames pass that a missing rule would have taken.
+ */
+static void otto_tc_flows_repack(struct otto_dsa_priv *priv)
+{
+	struct rtl83xx_flow *flow;
+	u32 total;
+	int err;
+
+	list_for_each_entry(flow, &priv->tc_flow_list, list) {
+		if (flow->rule.id < 0)
+			continue;
+		if (flow->rule.packet_cntr >= 0) {
+			mutex_lock(&priv->reg_mutex);
+			total = priv->r->packet_cntr_read(priv, flow->rule.packet_cntr);
+			mutex_unlock(&priv->reg_mutex);
+			flow->pending_pkts += total - flow->rule.last_packet_cnt;
+			flow->rule.last_packet_cnt = 0;
+		}
+		priv->r->pie_rule_rm(priv, &flow->rule);
+		otto_tc_packet_cntr_clear(priv, flow->rule.packet_cntr);
+		flow->rule.packet_cntr = -1;
+	}
+
+	list_for_each_entry(flow, &priv->tc_flow_list, list) {
+		if (flow->rule.id < 0)
+			continue;
+		err = priv->r->pie_rule_add(priv, &flow->rule);
+		if (err) {
+			dev_err(priv->dev, "flower rule %lx lost while reordering: %d\n",
+				flow->cookie, err);
+			flow->rule.id = -1;
+			continue;
+		}
+		flow->rule.packet_cntr = flow->rule.id;
+		otto_tc_packet_cntr_clear(priv, flow->rule.packet_cntr);
+	}
+}
+
 static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
-				    struct flow_cls_offload *f, int ingress_port)
+				    struct flow_cls_offload *f,
+				    const struct otto_tc_bind *bind)
 {
 	struct rtl83xx_flow *flow;
 	int err = 0;
@@ -533,6 +837,9 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 
 	flow->cookie = f->cookie;
 	flow->priv = priv;
+	flow->prio = f->common.prio;
+	flow->seq = priv->tc_flow_seq++;
+	INIT_LIST_HEAD(&flow->list);
 	/* kzalloc() leaves this at 0, a valid counter id; -1 means "none". */
 	flow->rule.packet_cntr = -1;
 
@@ -546,8 +853,43 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 	if (err)
 		goto out_remove;
 
-	flow->rule.spn = ingress_port;
-	flow->rule.spn_m = 0x7f;
+	if (bind->port >= 0) {
+		flow->rule.spn = bind->port;
+		flow->rule.spn_m = 0x7f;
+	} else {
+		/* not what the CPU port sends */
+		flow->rule.igr_normal_port = true;
+		flow->rule.igr_normal_port_m = true;
+	}
+
+	if (bind->vid >= 0) {
+		if (flow->rule.itag_m) {
+			NL_SET_ERR_MSG_MOD(f->common.extack, "the device gives the VLAN");
+			err = -EOPNOTSUPP;
+			goto out_remove;
+		}
+		flow->rule.itag = bind->vid;
+		flow->rule.itag_m = VLAN_VID_MASK;
+	}
+
+	if (bind->dmac) {
+		if (!is_zero_ether_addr(flow->rule.dmac_m)) {
+			NL_SET_ERR_MSG_MOD(f->common.extack, "the device gives the destination MAC");
+			err = -EOPNOTSUPP;
+			goto out_remove;
+		}
+		if (flow->rule.is_ipv6) {
+			/* No room for a MAC next to an IPv6 address. The fixed
+			 * part of a rule knows a frame that is for the router.
+			 */
+			flow->rule.phase = PHASE_IACL;
+			flow->rule.dmac_hit_sw = true;
+			flow->rule.dmac_hit_sw_m = true;
+		} else {
+			ether_addr_copy(flow->rule.dmac, bind->dmac);
+			eth_broadcast_addr(flow->rule.dmac_m);
+		}
+	}
 
 	/* Where the PIE rule ID is also the LOG table counter ID (RTL930x), the
 	 * counter is implied by the rule and only known once pie_rule_add() has
@@ -573,6 +915,10 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 		flow->rule.packet_cntr = flow->rule.id;
 	dev_dbg(priv->dev, "using PIE rule counter %d\n", flow->rule.packet_cntr);
 	otto_tc_packet_cntr_clear(priv, flow->rule.packet_cntr);
+
+	otto_tc_flow_link(priv, flow);
+	if (priv->family_id == RTL9300_FAMILY_ID && !otto_tc_flows_ordered(priv))
+		otto_tc_flows_repack(priv);
 
 	mutex_unlock(&priv->tc_flow_lock);
 	return 0;
@@ -621,6 +967,7 @@ static int otto_tc_delete_flower(struct otto_dsa_priv *priv,
 	if (err)
 		goto out_unlock;
 
+	list_del(&flow->list);
 	priv->r->pie_rule_rm(priv, &flow->rule);
 	otto_tc_packet_cntr_put(priv, flow->rule.packet_cntr);
 	if (flow->rule.mir_sel)
@@ -670,6 +1017,8 @@ static int otto_tc_stats_flower(struct otto_dsa_priv *priv,
 		new_packets = total_packets - flow->rule.last_packet_cnt;
 		flow->rule.last_packet_cnt = total_packets;
 	}
+	new_packets += flow->pending_pkts;
+	flow->pending_pkts = 0;
 
 	/* We have no byte counter, report packets only */
 	flow_stats_update(&cls_flower->stats, 0, new_packets, 0, lastused,
@@ -679,6 +1028,145 @@ out_unlock:
 	mutex_unlock(&priv->tc_flow_lock);
 
 	return err;
+}
+
+/* Flower blocks on the bridge and on its VLAN devices. These devices have no
+ * ndo_setup_tc(), so the block reaches the driver as an indirect one, from tc
+ * and from an nftables netdev chain alike.
+ */
+static int otto_tc_indr_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
+{
+	struct flow_cls_offload *cls = type_data;
+	struct otto_tc_indr *indr = cb_priv;
+	struct otto_tc_bind bind = {
+		.port = -1,
+		.vid = indr->vid,
+		.dmac = indr->router ? indr->mac : NULL,
+	};
+
+	if (type != TC_SETUP_CLSFLOWER)
+		return -EOPNOTSUPP;
+
+	switch (cls->command) {
+	case FLOW_CLS_REPLACE:
+		if (cls->common.chain_index) {
+			NL_SET_ERR_MSG_MOD(cls->common.extack, "only chain 0 is offloaded");
+			return -EOPNOTSUPP;
+		}
+		return otto_tc_configure_flower(indr->priv, cls, &bind);
+	case FLOW_CLS_DESTROY:
+		return otto_tc_delete_flower(indr->priv, cls);
+	case FLOW_CLS_STATS:
+		return otto_tc_stats_flower(indr->priv, cls);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static void otto_tc_indr_release(void *cb_priv)
+{
+	struct otto_tc_indr *indr = cb_priv;
+
+	list_del(&indr->list);
+	kfree(indr);
+}
+
+static bool otto_tc_bridge_is_ours(struct otto_dsa_priv *priv, const struct net_device *br)
+{
+	for (int i = 0; i < priv->r->cpu_port; i++) {
+		const struct dsa_port *dp = priv->ports[i].dp;
+
+		if (dp && dsa_port_bridge_dev_get(dp) == br)
+			return true;
+	}
+
+	return false;
+}
+
+static struct otto_tc_indr *otto_tc_indr_find(struct otto_dsa_priv *priv,
+					      const struct net_device *dev,
+					      const struct flow_block *block)
+{
+	struct otto_tc_indr *indr;
+
+	list_for_each_entry(indr, &priv->tc_indr_list, list)
+		if (indr->dev == dev && indr->block == block)
+			return indr;
+
+	return NULL;
+}
+
+static int otto_tc_indr_setup_cb(struct net_device *dev, struct Qdisc *sch, void *cb_priv,
+				 enum tc_setup_type type, void *type_data, void *data,
+				 void (*cleanup)(struct flow_block_cb *block_cb))
+{
+	struct flow_block_offload *f = type_data;
+	struct otto_dsa_priv *priv = cb_priv;
+	struct flow_block_cb *block_cb;
+	struct otto_tc_indr *indr;
+	bool router = false;
+	int vid = -1;
+
+	if (!dev || type != TC_SETUP_BLOCK)
+		return -EOPNOTSUPP;
+
+	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+		return -EOPNOTSUPP;
+
+	if (is_vlan_dev(dev)) {
+		if (!otto_tc_bridge_is_ours(priv, vlan_dev_real_dev(dev)))
+			return -EOPNOTSUPP;
+		vid = vlan_dev_vlan_id(dev);
+		router = true;
+	} else if (!netif_is_bridge_master(dev) || !otto_tc_bridge_is_ours(priv, dev)) {
+		return -EOPNOTSUPP;
+	}
+
+	f->driver_block_list = &otto_tc_indr_block_cb_list;
+
+	switch (f->command) {
+	case FLOW_BLOCK_BIND:
+		if (otto_tc_indr_find(priv, dev, f->block))
+			return -EBUSY;
+
+		indr = kzalloc(sizeof(*indr), GFP_KERNEL);
+		if (!indr)
+			return -ENOMEM;
+
+		indr->priv = priv;
+		indr->dev = dev;
+		indr->block = f->block;
+		indr->vid = vid;
+		indr->router = router;
+		ether_addr_copy(indr->mac, dev->dev_addr);
+
+		block_cb = flow_indr_block_cb_alloc(otto_tc_indr_block_cb, indr, indr,
+						    otto_tc_indr_release, f, dev, sch, data,
+						    priv, cleanup);
+		if (IS_ERR(block_cb)) {
+			kfree(indr);
+			return PTR_ERR(block_cb);
+		}
+
+		list_add(&indr->list, &priv->tc_indr_list);
+		flow_block_cb_add(block_cb, f);
+		list_add_tail(&block_cb->driver_list, &otto_tc_indr_block_cb_list);
+		return 0;
+	case FLOW_BLOCK_UNBIND:
+		indr = otto_tc_indr_find(priv, dev, f->block);
+		if (!indr)
+			return -ENOENT;
+
+		block_cb = flow_block_cb_lookup(f->block, otto_tc_indr_block_cb, indr);
+		if (!block_cb)
+			return -ENOENT;
+
+		flow_indr_block_cb_remove(block_cb, f);
+		list_del(&block_cb->driver_list);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 static int otto_tc_pie_cls_flower_add(struct otto_dsa_priv *priv, int port,
@@ -695,7 +1183,7 @@ static int otto_tc_pie_cls_flower_add(struct otto_dsa_priv *priv, int port,
 		return -EOPNOTSUPP;
 	}
 
-	return otto_tc_configure_flower(priv, cls, port);
+	return otto_tc_configure_flower(priv, cls, &(struct otto_tc_bind){ port, -1, NULL });
 }
 
 static int otto_tc_pie_cls_flower_del(struct otto_dsa_priv *priv,
