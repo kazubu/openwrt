@@ -181,6 +181,7 @@ struct otto_l3_ctrl {
 	struct notifier_block nd_nb;
 	struct delayed_work resync_work;
 	struct delayed_work neigh_work;	/* keeps the neighbours of forwarding routes checked */
+	u32 host_moves;			/* host entries moved to make room for another */
 	u32 neigh_max;			/* neighbour routes of both families together */
 	u32 neigh_min;			/* of them, kept for each family */
 	unsigned int resync_delay;

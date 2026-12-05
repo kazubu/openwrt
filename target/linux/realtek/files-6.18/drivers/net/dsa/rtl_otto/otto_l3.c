@@ -734,13 +734,179 @@ static int otto_l3_930x_bucket_pick(u32 occupied, int width, int *score)
 	return slot;
 }
 
+static int otto_l3_930x_host_hw_idx(int idx)
+{
+	return (idx / 6) * 8 + idx % 6;
+}
+
+/* Copies the entry at logical slot @from to @to and only then takes the old
+ * one out. The hardware looks an address up in both halves of the table and
+ * the two copies say the same, so the address has an entry throughout.
+ */
+static int otto_l3_930x_host_entry_copy(struct otto_l3_ctrl *ctrl, int from, int to)
+{
+	u32 data[5];
+	int err;
+
+	err = otto_table_read(RTL9300_TBL_L3_HOST_ROUTE_IPUC,
+			      otto_l3_930x_host_hw_idx(from), &data);
+	if (err)
+		return err;
+	if (to >= 0) {
+		err = otto_table_write(RTL9300_TBL_L3_HOST_ROUTE_IPUC,
+				       otto_l3_930x_host_hw_idx(to), &data);
+		if (err)
+			return err;
+		ctrl->host_moves++;
+	}
+
+	data[0] &= ~BIT(31);
+	err = otto_table_write(RTL9300_TBL_L3_HOST_ROUTE_IPUC,
+			       otto_l3_930x_host_hw_idx(from), &data);
+	if (err)
+		dev_err(ctrl->dev, "host entry %d not cleared after its move to %d: %d\n",
+			from, to, err);
+
+	return err;
+}
+
+/* Moves the entry @e, read from logical slot @idx in half @t of the table, to
+ * the bucket its address has in the other half. With @dry it only says
+ * whether that bucket has the place.
+ */
+static int otto_l3_930x_host_entry_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_route *e,
+					 int idx, int t, bool dry)
+{
+	int width = otto_l3_930x_slot_widths[e->attr.type & 0x3];
+	u32 base, occupied;
+	int slot, score;
+
+	slot = otto_l3_930x_bucket_scan(ctrl, e, 1 - t, &base, &occupied);
+	if (slot >= 0)	/* a copy a failed move left there */
+		return dry ? 0 : otto_l3_930x_host_entry_copy(ctrl, idx, -1);
+	if (slot != -ENOENT)
+		return slot;
+
+	slot = otto_l3_930x_bucket_pick(occupied, width, &score);
+	if (slot < 0 || dry)
+		return slot < 0 ? slot : 0;
+
+	return otto_l3_930x_host_entry_copy(ctrl, idx, (base / 8) * 6 + slot);
+}
+
+/* Frees group @g, three slots, of the bucket at @base in half @t by moving
+ * what it holds - one IPv6 entry or up to three IPv4 ones - to the other half.
+ * With @one, the first entry moved is enough. Returns the slot freed.
+ */
+static int otto_l3_930x_group_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_route *e,
+				    u32 base, int t, int g, bool one, bool dry)
+{
+	int first = (base / 8) * 6 + 3 * g;
+	int err, width;
+
+	for (int slot = 0; slot < 3; slot += width) {
+		err = otto_l3_930x_host_route_read(ctrl, first + slot, e);
+		if (err)
+			return err;
+		width = e->attr.valid ? otto_l3_930x_slot_widths[e->attr.type & 0x3] : 1;
+		if (!e->attr.valid)
+			continue;
+		if (e->attr.type != ROUTE_TYPE_IP4UC && e->attr.type != ROUTE_TYPE_IP6UC)
+			return -ENOSPC;
+
+		err = otto_l3_930x_host_entry_evict(ctrl, e, first + slot, t, dry);
+		if (one && !err)
+			return first + slot;
+		if (err && !(one && err == -ENOSPC))
+			return err;
+	}
+
+	return one ? -ENOSPC : first;
+}
+
+/* Frees a group of a bucket whose two groups hold no more than three IPv4
+ * entries between them, by moving those of the emptier group into the other.
+ * Entries that come and go leave buckets like that.
+ */
+static int otto_l3_930x_bucket_compact(struct otto_l3_ctrl *ctrl, struct otto_l3_route *e,
+				       u32 base, u32 occupied)
+{
+	u32 group[2] = { occupied & 0x7, (occupied >> 3) & 0x7 };
+	int first = (base / 8) * 6;
+	int from, to, err, dst;
+
+	if (!group[0] || !group[1] || hweight32(group[0]) + hweight32(group[1]) > 3)
+		return -ENOSPC;
+
+	for (int slot = 0; slot < 6; slot++) {
+		if (!(occupied & BIT(slot)))
+			continue;
+		err = otto_l3_930x_host_route_read(ctrl, first + slot, e);
+		if (err)
+			return err;
+		if (!e->attr.valid || e->attr.type != ROUTE_TYPE_IP4UC)
+			return -ENOSPC;
+	}
+
+	from = hweight32(group[0]) < hweight32(group[1]) ? 0 : 1;
+	to = 1 - from;
+	for (int slot = 0; slot < 3; slot++) {
+		if (!(group[from] & BIT(slot)))
+			continue;
+		dst = ffz(group[to]);
+		err = otto_l3_930x_host_entry_copy(ctrl, first + 3 * from + slot,
+						   first + 3 * to + dst);
+		if (err)
+			return err;
+		group[to] |= BIT(dst);
+	}
+
+	return first + 3 * from;
+}
+
+/* Both buckets of an address are full: make a place in one of them out of
+ * entries that have a place elsewhere. Returns the logical slot freed.
+ */
+static int otto_l3_930x_make_room(struct otto_l3_ctrl *ctrl, const u32 *base,
+				  const u32 *occupied, int width)
+{
+	struct otto_l3_route *e;
+	int slot = -ENOSPC;
+
+	if (width != 1 && width != 3)
+		return -ENOSPC;
+
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e)
+		return -ENOSPC;
+
+	for (int t = 0; width == 3 && slot < 0 && t < 2; t++)
+		slot = otto_l3_930x_bucket_compact(ctrl, e, base[t], occupied[t]);
+
+	for (int t = 0; slot < 0 && t < 2; t++) {
+		for (int g = 0; slot < 0 && g < 2; g++) {
+			/* All of a group or nothing, where all of it is needed */
+			if (width == 3 &&
+			    otto_l3_930x_group_evict(ctrl, e, base[t], t, g, false, true) < 0)
+				continue;
+			slot = otto_l3_930x_group_evict(ctrl, e, base[t], t, g, width == 1, false);
+		}
+	}
+
+	kfree(e);
+
+	return slot < 0 ? -ENOSPC : slot;
+}
+
 /* Return a logical slot, -ENOENT for a missing route, or -ENOSPC if full.
  *
  * An address has one bucket of six slots in each half of the table, under a
  * hash of its own, and the hardware looks both up, so a new entry may go into
  * either. It goes where otto_l3_930x_bucket_pick() finds the better place,
  * which keeps the two halves evenly filled: filling the first before the
- * second leaves far more addresses with both their buckets full.
+ * second leaves far more addresses with both their buckets full. For one
+ * whose buckets are full all the same, entries in them move to the buckets
+ * they have in the other half, or closer together.
  */
 static int otto_l3_930x_find_slot(struct otto_l3_ctrl *ctrl, struct otto_l3_route *rt, bool must_exist)
 {
@@ -768,7 +934,7 @@ static int otto_l3_930x_find_slot(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 	}
 
 	if (best_t < 0)
-		return -ENOSPC;
+		return otto_l3_930x_make_room(ctrl, base, occupied, slot_width);
 
 	return (base[best_t] / 8) * 6 + best_slot;
 }
@@ -3026,6 +3192,10 @@ static void otto_l3_route_remove(struct otto_l3_ctrl *ctrl, struct otto_l3_route
 			dev_dbg(ctrl->dev, "Got id for host route: %d\n", id);
 			r->attr.valid = false;
 			ctrl->cfg->host_route_write(ctrl, id, r);
+			/* and the copy a move that failed halfway left behind */
+			id = ctrl->cfg->find_slot(ctrl, r, true);
+			if (id >= 0)
+				ctrl->cfg->host_route_write(ctrl, id, r);
 		} else if (r->attr.valid) {
 			dev_err(ctrl->dev, "Host route %s was not in hardware\n",
 				otto_l3_route_dst(r, dst, sizeof(dst)));
@@ -5283,6 +5453,7 @@ static void otto_l3_930x_dbgfs_init(struct otto_l3_ctrl *ctrl)
 	debugfs_create_file("nexthops", 0400, root, ctrl, &otto_l3_930x_nexthop_fops);
 	debugfs_create_file("router_macs", 0400, root, ctrl, &otto_l3_router_mac_fops);
 	debugfs_create_file("clear_route_hits", 0200, root, ctrl, &otto_l3_930x_clear_hit_fops);
+	debugfs_create_u32("host_moves", 0400, root, &ctrl->host_moves);
 	debugfs_create_u32("neigh_routes_max", 0600, root, &ctrl->neigh_max);
 	debugfs_create_u32("neigh_routes_min", 0600, root, &ctrl->neigh_min);
 	debugfs_create_file("neigh_routes", 0400, root, ctrl, &otto_l3_neigh_routes_fops);
