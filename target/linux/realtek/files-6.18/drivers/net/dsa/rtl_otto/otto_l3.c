@@ -995,13 +995,34 @@ static int otto_l3_930x_host_entry_copy(struct otto_l3_ctrl *ctrl, int from, int
 	return err;
 }
 
-/* Moves the entry @e, read from logical slot @idx in half @t of the table, to
- * the bucket its address has in the other half. With @dry it only says
- * whether that bucket has the place.
+/* How many entries may move one after the other to make room for one: the
+ * entry in the way goes to its bucket in the other half, an entry there to its
+ * own other bucket to let it in, and so on.
  */
-static int otto_l3_930x_host_entry_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_route *e,
-					 int idx, int t, bool dry)
+#define OTTO_L3_930X_MOVE_DEPTH	3
+
+/* The state of a search for room: an entry read at each step of the chain, and
+ * the buckets the chain goes through. Nothing moves into one of those, or a
+ * later step would find another entry where an earlier one saw its own.
+ */
+struct otto_l3_930x_room {
+	struct otto_l3_route e[OTTO_L3_930X_MOVE_DEPTH];
+	u32 path[OTTO_L3_930X_MOVE_DEPTH];
+	int steps;
+};
+
+static int otto_l3_930x_bucket_free(struct otto_l3_ctrl *ctrl, struct otto_l3_930x_room *room,
+				    u32 base, int t, int width, int depth, bool dry);
+
+/* Moves the entry read from logical slot @idx in half @t of the table, the
+ * one of step @room->steps - 1, to the bucket its address has in the other
+ * half. A full bucket there gets room made the same way, @depth steps further
+ * at most. With @dry it only says whether there is a place.
+ */
+static int otto_l3_930x_host_entry_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_930x_room *room,
+					 int idx, int t, int depth, bool dry)
 {
+	struct otto_l3_route *e = &room->e[room->steps - 1];
 	int width = otto_l3_930x_slot_widths[e->attr.type & 0x3];
 	u32 base, occupied;
 	int slot, score;
@@ -1012,20 +1033,31 @@ static int otto_l3_930x_host_entry_evict(struct otto_l3_ctrl *ctrl, struct otto_
 	if (slot != -ENOENT)
 		return slot;
 
+	for (int i = 0; i < room->steps; i++)
+		if (room->path[i] == base)
+			return -ENOSPC;
+
 	slot = otto_l3_930x_bucket_pick(occupied, width, &score);
+	if (slot >= 0)
+		return dry ? 0 : otto_l3_930x_host_entry_copy(ctrl, idx, (base / 8) * 6 + slot);
+	if (!depth)
+		return -ENOSPC;
+
+	slot = otto_l3_930x_bucket_free(ctrl, room, base, 1 - t, width, depth - 1, dry);
 	if (slot < 0 || dry)
 		return slot < 0 ? slot : 0;
 
-	return otto_l3_930x_host_entry_copy(ctrl, idx, (base / 8) * 6 + slot);
+	return otto_l3_930x_host_entry_copy(ctrl, idx, slot);
 }
 
 /* Frees group @g, three slots, of the bucket at @base in half @t by moving
  * what it holds - one IPv6 entry or up to three IPv4 ones - to the other half.
  * With @one, the first entry moved is enough. Returns the slot freed.
  */
-static int otto_l3_930x_group_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_route *e,
-				    u32 base, int t, int g, bool one, bool dry)
+static int otto_l3_930x_group_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_930x_room *room,
+				    u32 base, int t, int g, bool one, int depth, bool dry)
 {
+	struct otto_l3_route *e = &room->e[room->steps - 1];
 	int first = (base / 8) * 6 + 3 * g;
 	int err, width;
 
@@ -1039,7 +1071,7 @@ static int otto_l3_930x_group_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_ro
 		if (e->attr.type != ROUTE_TYPE_IP4UC && e->attr.type != ROUTE_TYPE_IP6UC)
 			return -ENOSPC;
 
-		err = otto_l3_930x_host_entry_evict(ctrl, e, first + slot, t, dry);
+		err = otto_l3_930x_host_entry_evict(ctrl, room, first + slot, t, depth, dry);
 		if (one && !err)
 			return first + slot;
 		if (err && !(one && err == -ENOSPC))
@@ -1054,28 +1086,29 @@ static int otto_l3_930x_group_evict(struct otto_l3_ctrl *ctrl, struct otto_l3_ro
  * Entries that come and go leave buckets like that.
  */
 static int otto_l3_930x_bucket_compact(struct otto_l3_ctrl *ctrl, struct otto_l3_route *e,
-				       u32 base, u32 occupied)
+				       u32 base, bool dry)
 {
-	u32 group[2] = { occupied & 0x7, (occupied >> 3) & 0x7 };
 	int first = (base / 8) * 6;
 	int from, to, err, dst;
+	u32 group[2] = {};
+
+	for (int slot = 0; slot < 6; slot++) {
+		err = otto_l3_930x_host_route_read(ctrl, first + slot, e);
+		if (err)
+			return err;
+		if (!e->attr.valid)
+			continue;
+		if (e->attr.type != ROUTE_TYPE_IP4UC)
+			return -ENOSPC;
+		group[slot / 3] |= BIT(slot % 3);
+	}
 
 	if (!group[0] || !group[1] || hweight32(group[0]) + hweight32(group[1]) > 3)
 		return -ENOSPC;
 
-	for (int slot = 0; slot < 6; slot++) {
-		if (!(occupied & BIT(slot)))
-			continue;
-		err = otto_l3_930x_host_route_read(ctrl, first + slot, e);
-		if (err)
-			return err;
-		if (!e->attr.valid || e->attr.type != ROUTE_TYPE_IP4UC)
-			return -ENOSPC;
-	}
-
 	from = hweight32(group[0]) < hweight32(group[1]) ? 0 : 1;
 	to = 1 - from;
-	for (int slot = 0; slot < 3; slot++) {
+	for (int slot = 0; !dry && slot < 3; slot++) {
 		if (!(group[from] & BIT(slot)))
 			continue;
 		dst = ffz(group[to]);
@@ -1089,38 +1122,57 @@ static int otto_l3_930x_bucket_compact(struct otto_l3_ctrl *ctrl, struct otto_l3
 	return first + 3 * from;
 }
 
-/* Both buckets of an address are full: make a place in one of them out of
- * entries that have a place elsewhere. Returns the logical slot freed.
+/* Makes a place @width slots wide in the full bucket at @base in half @t,
+ * out of entries that have a place elsewhere, each of them at most @depth
+ * steps away. Returns the logical slot freed.
  */
-static int otto_l3_930x_make_room(struct otto_l3_ctrl *ctrl, const u32 *base,
-				  const u32 *occupied, int width)
+static int otto_l3_930x_bucket_free(struct otto_l3_ctrl *ctrl, struct otto_l3_930x_room *room,
+				    u32 base, int t, int width, int depth, bool dry)
 {
-	struct otto_l3_route *e;
+	int slot = -ENOSPC;
+
+	if (room->steps >= OTTO_L3_930X_MOVE_DEPTH)
+		return -ENOSPC;
+	room->path[room->steps++] = base;
+
+	if (width == 3)
+		slot = otto_l3_930x_bucket_compact(ctrl, &room->e[room->steps - 1], base, dry);
+
+	for (int g = 0; slot < 0 && g < 2; g++) {
+		/* All of a group or nothing, where all of it is needed */
+		if (width == 3 && !dry &&
+		    otto_l3_930x_group_evict(ctrl, room, base, t, g, false, depth, true) < 0)
+			continue;
+		slot = otto_l3_930x_group_evict(ctrl, room, base, t, g, width == 1, depth, dry);
+	}
+
+	room->steps--;
+
+	return slot < 0 ? -ENOSPC : slot;
+}
+
+/* Both buckets of an address are full: make a place in one of them. The
+ * shortest chain of moves that does it is the one taken.
+ */
+static int otto_l3_930x_make_room(struct otto_l3_ctrl *ctrl, const u32 *base, int width)
+{
+	struct otto_l3_930x_room *room;
 	int slot = -ENOSPC;
 
 	if (width != 1 && width != 3)
 		return -ENOSPC;
 
-	e = kzalloc(sizeof(*e), GFP_KERNEL);
-	if (!e)
+	room = kzalloc(sizeof(*room), GFP_KERNEL);
+	if (!room)
 		return -ENOSPC;
 
-	for (int t = 0; width == 3 && slot < 0 && t < 2; t++)
-		slot = otto_l3_930x_bucket_compact(ctrl, e, base[t], occupied[t]);
+	for (int depth = 0; slot < 0 && depth < OTTO_L3_930X_MOVE_DEPTH; depth++)
+		for (int t = 0; slot < 0 && t < 2; t++)
+			slot = otto_l3_930x_bucket_free(ctrl, room, base[t], t, width, depth, false);
 
-	for (int t = 0; slot < 0 && t < 2; t++) {
-		for (int g = 0; slot < 0 && g < 2; g++) {
-			/* All of a group or nothing, where all of it is needed */
-			if (width == 3 &&
-			    otto_l3_930x_group_evict(ctrl, e, base[t], t, g, false, true) < 0)
-				continue;
-			slot = otto_l3_930x_group_evict(ctrl, e, base[t], t, g, width == 1, false);
-		}
-	}
+	kfree(room);
 
-	kfree(e);
-
-	return slot < 0 ? -ENOSPC : slot;
+	return slot;
 }
 
 /* Return a logical slot, -ENOENT for a missing route, or -ENOSPC if full.
@@ -1131,7 +1183,8 @@ static int otto_l3_930x_make_room(struct otto_l3_ctrl *ctrl, const u32 *base,
  * which keeps the two halves evenly filled: filling the first before the
  * second leaves far more addresses with both their buckets full. For one
  * whose buckets are full all the same, entries in them move to the buckets
- * they have in the other half, or closer together.
+ * they have in the other half, or closer together, and entries there move on
+ * in turn where that is what it takes.
  */
 static int otto_l3_930x_find_slot(struct otto_l3_ctrl *ctrl, struct otto_l3_route *rt, bool must_exist)
 {
@@ -1159,7 +1212,7 @@ static int otto_l3_930x_find_slot(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 	}
 
 	if (best_t < 0)
-		return otto_l3_930x_make_room(ctrl, base, occupied, slot_width);
+		return otto_l3_930x_make_room(ctrl, base, slot_width);
 
 	return (base[best_t] / 8) * 6 + best_slot;
 }
