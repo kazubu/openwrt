@@ -6105,6 +6105,9 @@ static void otto_l3_resync_work_do(struct work_struct *work)
 	mod_delayed_work(system_long_wq, &ctrl->resync_work, ctrl->resync_delay);
 }
 
+#define OTTO_L3_NEIGH_CHECK_INTERVAL	(15 * HZ)
+#define OTTO_L3_NEIGH_SOON_CHECKS	30
+
 /* A fast age takes the next hops among the learnt entries of a port out of the
  * table on RTL839x, while their routes go on naming the rows, and the switch
  * may learn another address into one. Place such routes again, as an update of
@@ -6116,6 +6119,7 @@ static void otto_l3_fast_age_work_do(struct work_struct *work)
 {
 	struct otto_l3_ctrl *ctrl = container_of(work, struct otto_l3_ctrl, fast_age_work);
 	struct otto_l3_route *r;
+	bool trapped = false;
 
 	guard(mutex)(&ctrl->resource_lock);
 
@@ -6127,6 +6131,16 @@ static void otto_l3_fast_age_work_do(struct work_struct *work)
 
 		otto_l3_route_update_hw(ctrl, r, r->nh.mac);
 		otto_l3_fib6_flags_report(ctrl, r);
+		trapped |= !r->hw_forward;
+	}
+
+	/* A link that comes back has its hosts learnt again within seconds,
+	 * and their neighbours give no event for it. Have the neighbour check
+	 * look for them every second for a while, see otto_l3_neigh_work_do().
+	 */
+	if (trapped && ctrl->cfg->use_l3_tables) {
+		ctrl->neigh_soon = OTTO_L3_NEIGH_SOON_CHECKS;
+		mod_delayed_work(system_long_wq, &ctrl->neigh_work, HZ);
 	}
 }
 
@@ -6142,20 +6156,27 @@ void otto_l3_fast_aged(struct otto_dsa_priv *priv)
 		queue_work(priv->wq, &ctrl->fast_age_work);
 }
 
-#define OTTO_L3_NEIGH_CHECK_INTERVAL	(15 * HZ)
-
 /* What the hardware forwards never reaches the CPU, so the kernel sees no
  * traffic that would confirm the neighbour behind it: the entry goes stale
  * and stays so, and a host that left or changed its MAC keeps its row. Have
  * the kernel probe every stale neighbour a forwarding route goes through. One
  * that answers is confirmed, one that does not fails, and the neighbour event
  * of that turns its routes to trapping, or takes its neighbour route out.
+ *
+ * A route whose gateway had no L2 entry when its neighbour came traps, and no
+ * event follows when the switch learns the MAC: a neighbour set by hand has
+ * none to give, and neither has one that stays reachable. Look for the entry
+ * here, and set the route up again once it is there. After a fast age that
+ * made routes trap, look every second while one of them still waits, for
+ * OTTO_L3_NEIGH_SOON_CHECKS times.
  */
 static void otto_l3_neigh_work_do(struct work_struct *work)
 {
 	struct otto_l3_ctrl *ctrl = container_of(to_delayed_work(work), struct otto_l3_ctrl,
 						 neigh_work);
+	unsigned long delay = OTTO_L3_NEIGH_CHECK_INTERVAL;
 	struct otto_l3_route *r;
+	bool waiting = false;
 
 	rtnl_lock();
 	mutex_lock(&ctrl->resource_lock);
@@ -6163,10 +6184,18 @@ static void otto_l3_neigh_work_do(struct work_struct *work)
 		bool v4 = r->attr.type == ROUTE_TYPE_IP4UC;
 		struct net_device *ndev;
 		struct neighbour *n;
+		bool valid;
+		u64 mac;
 
-		if (!r->hw_forward || !otto_l3_route_has_gw(r))
+		if (!otto_l3_route_has_gw(r))
 			continue;
 		if (!v4 && !IS_REACHABLE(CONFIG_IPV6))
+			continue;
+		/* A route that traps with an L2 entry and a port traps for
+		 * another reason, which this check does not lift
+		 */
+		if (!r->hw_forward && r->nh.port != ctrl->priv->r->port_ignore &&
+		    otto_fdb_nexthop_current(ctrl->priv, &r->nh))
 			continue;
 
 		ndev = __dev_get_by_index(&init_net, r->gw_ifindex);
@@ -6180,14 +6209,32 @@ static void otto_l3_neigh_work_do(struct work_struct *work)
 		if (!n)
 			continue;
 
-		if (READ_ONCE(n->nud_state) & NUD_STALE)
+		if (!r->hw_forward) {
+			read_lock_bh(&n->lock);
+			valid = (n->nud_state & NUD_VALID) && !n->dead;
+			mac = ether_addr_to_u64(n->ha);
+			read_unlock_bh(&n->lock);
+
+			if (valid && otto_fdb_nexthop_ready(ctrl->priv, &r->nh, mac)) {
+				otto_l3_route_update_hw(ctrl, r, mac);
+				otto_l3_fib6_flags_report(ctrl, r);
+			}
+			waiting |= valid && !r->hw_forward;
+		} else if (READ_ONCE(n->nud_state) & NUD_STALE) {
 			neigh_event_send(n, NULL);
+		}
 		neigh_release(n);
+	}
+	if (waiting && ctrl->neigh_soon) {
+		ctrl->neigh_soon--;
+		delay = HZ;
+	} else {
+		ctrl->neigh_soon = 0;
 	}
 	mutex_unlock(&ctrl->resource_lock);
 	rtnl_unlock();
 
-	queue_delayed_work(system_long_wq, &ctrl->neigh_work, OTTO_L3_NEIGH_CHECK_INTERVAL);
+	queue_delayed_work(system_long_wq, &ctrl->neigh_work, delay);
 }
 
 int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)

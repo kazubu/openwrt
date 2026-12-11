@@ -345,6 +345,23 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
 	return 0;
 }
 
+/* Whether the switch holds an entry otto_fdb_nexthop_add() can take for @nh,
+ * and knows the port of its address: the entry of a next hop stays when its
+ * address ages out, without a port until the switch learns the address again
+ */
+bool otto_fdb_nexthop_ready(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh, u64 mac)
+{
+	struct otto_l2_entry e = {};
+	int idx;
+
+	guard(mutex)(&priv->reg_mutex);
+
+	idx = otto_l2_find(priv, priv->r->l2_hash_seed(mac, nh->rvid), &e);
+
+	return idx >= 0 && otto_l2_nexthop_reaches(priv, idx) &&
+	       e.port != priv->r->port_ignore;
+}
+
 /* Whether the row of @nh still holds the entry it took, as a next hop on the
  * same port
  */

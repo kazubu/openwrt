@@ -33,6 +33,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
 void otto_fdb_nexthop_del(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh);
 bool otto_fdb_nexthop_current(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh);
 void otto_fdb_port_nexthops_unpin(struct otto_dsa_priv *priv, int port);
+bool otto_fdb_nexthop_ready(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh, u64 mac);
 
 void otto_fdb_dbgfs_init(struct otto_dsa_priv *priv);
 
