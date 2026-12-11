@@ -2281,22 +2281,27 @@ static enum rtl930x_template_field_id rtl930x_fixed_templates[RTL930X_N_TEMPLATE
 	  RTL930X_TEMPLATE_FIELD_SIP6, RTL930X_TEMPLATE_FIELD_SIP7, RTL930X_TEMPLATE_FIELD_VLAN,
 	  RTL930X_TEMPLATE_FIELD_RANGE_CHK, RTL930X_TEMPLATE_FIELD_SPM0, RTL930X_TEMPLATE_FIELD_SPM1
 	}, {
-	  /* A piece of an IPv6 address only matches in the field of its own
-	   * number, the way the fixed templates have them: SIP4 or DIP4 in
-	   * field 4. One template cannot hold both addresses, not in part either.
+	  /* A value wider than a field is cut into pieces, and a piece only
+	   * matches in a field whose number has the piece's number for a
+	   * remainder, the way the fixed templates have them: piece 4 of an
+	   * IPv6 address in field 4, piece 1 of a MAC address in field 1, 4, 7
+	   * or 10. So one template cannot hold both IPv6 addresses, not in part
+	   * either, and has four fields left for the rest. A rule that needs
+	   * fields of both templates takes a row of each, see
+	   * otto_pie_930x_rule_add(): the source MAC is split over the two.
 	   *
 	   * 5: an IPv6 destination with VLAN and L4
 	   */
 	  RTL930X_TEMPLATE_FIELD_DIP0, RTL930X_TEMPLATE_FIELD_DIP1, RTL930X_TEMPLATE_FIELD_DIP2,
 	  RTL930X_TEMPLATE_FIELD_DIP3, RTL930X_TEMPLATE_FIELD_DIP4, RTL930X_TEMPLATE_FIELD_DIP5,
 	  RTL930X_TEMPLATE_FIELD_DIP6, RTL930X_TEMPLATE_FIELD_DIP7, RTL930X_TEMPLATE_FIELD_ITAG,
-	  RTL930X_TEMPLATE_FIELD_IP_TOS_PROTO, RTL930X_TEMPLATE_FIELD_L4_SPORT, RTL930X_TEMPLATE_FIELD_L4_DPORT
+	  RTL930X_TEMPLATE_FIELD_SMAC0, RTL930X_TEMPLATE_FIELD_L4_SPORT, RTL930X_TEMPLATE_FIELD_L4_DPORT
 	}, {
-	  /* 6: an IPv6 source with VLAN and L4 */
+	  /* 6: an IPv6 source with VLAN and the L4 destination port */
 	  RTL930X_TEMPLATE_FIELD_SIP0, RTL930X_TEMPLATE_FIELD_SIP1, RTL930X_TEMPLATE_FIELD_SIP2,
 	  RTL930X_TEMPLATE_FIELD_SIP3, RTL930X_TEMPLATE_FIELD_SIP4, RTL930X_TEMPLATE_FIELD_SIP5,
 	  RTL930X_TEMPLATE_FIELD_SIP6, RTL930X_TEMPLATE_FIELD_SIP7, RTL930X_TEMPLATE_FIELD_ITAG,
-	  RTL930X_TEMPLATE_FIELD_IP_TOS_PROTO, RTL930X_TEMPLATE_FIELD_L4_SPORT, RTL930X_TEMPLATE_FIELD_L4_DPORT
+	  RTL930X_TEMPLATE_FIELD_L4_DPORT, RTL930X_TEMPLATE_FIELD_SMAC1, RTL930X_TEMPLATE_FIELD_SMAC2
 	},
 };
 
@@ -2661,21 +2666,34 @@ static bool otto_pie_930x_templ_has(int t, enum rtl930x_template_field_id field_
 	return false;
 }
 
-/* Verify that the rule pr is compatible with a given template t in block
- * Note that this function is SoC specific since the values of e.g. RTL930X_TEMPLATE_FIELD_SIP0
- * depend on the SoC
+/* What a rule matches on that template t has no field for, as a mask of
+ * RTL930X_MISS_*: nothing when the template holds the whole rule. The source
+ * MAC counts piece by piece, the templates for IPv6 addresses each hold a part.
  */
-static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
-					 struct pie_rule *pr, int t)
+#define RTL930X_MISS_SIP	BIT(0)
+#define RTL930X_MISS_DIP	BIT(1)
+#define RTL930X_MISS_SMAC0	BIT(2)
+#define RTL930X_MISS_SMAC1	BIT(3)
+#define RTL930X_MISS_SMAC2	BIT(4)
+#define RTL930X_MISS_DMAC	BIT(5)
+#define RTL930X_MISS_ETHERTYPE	BIT(6)
+#define RTL930X_MISS_VLAN	BIT(7)
+#define RTL930X_MISS_SPORT	BIT(8)
+#define RTL930X_MISS_DPORT	BIT(9)
+#define RTL930X_MISS_ALL	GENMASK(9, 0)
+
+static u32 otto_pie_930x_missing(const struct pie_rule *pr, int t)
 {
+	u32 miss = 0;
+
 	if (t < 0 || t >= ARRAY_SIZE(rtl930x_fixed_templates))
-		return -1;
+		return RTL930X_MISS_ALL;
 
 	if (!pr->is_ipv6 && pr->sip_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_SIP0))
-		return -1;
+		miss |= RTL930X_MISS_SIP;
 
 	if (!pr->is_ipv6 && pr->dip_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_DIP0))
-		return -1;
+		miss |= RTL930X_MISS_DIP;
 
 	if (pr->is_ipv6) {
 		/* Field 0 holds the last 16 bits of an address, field 7 the first */
@@ -2686,41 +2704,39 @@ static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
 					  RTL930X_TEMPLATE_FIELD_DIP2 + i - 2;
 
 			if (pr->sip6_m.s6_addr16[7 - i] && !otto_pie_930x_templ_has(t, sip))
-				return -1;
+				miss |= RTL930X_MISS_SIP;
 			if (pr->dip6_m.s6_addr16[7 - i] && !otto_pie_930x_templ_has(t, dip))
-				return -1;
+				miss |= RTL930X_MISS_DIP;
 		}
 	}
 
-	if (ether_addr_to_u64(pr->smac_m) && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_SMAC0))
-		return -1;
+	/* Piece 0 is the last 16 bits of the address */
+	for (int i = 0; i < 3; i++)
+		if ((pr->smac_m[4 - 2 * i] | pr->smac_m[5 - 2 * i]) &&
+		    !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_SMAC0 + i))
+			miss |= RTL930X_MISS_SMAC0 << i;
 
 	if (ether_addr_to_u64(pr->dmac_m) && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_DMAC0))
-		return -1;
+		miss |= RTL930X_MISS_DMAC;
 
 	if (pr->ethertype_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_ETHERTYPE))
-		return -1;
+		miss |= RTL930X_MISS_ETHERTYPE;
 
 	if (pr->itag_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_VLAN))
-		return -1;
+		miss |= RTL930X_MISS_VLAN;
 
 	if (pr->sport_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_L4_SPORT))
-		return -1;
+		miss |= RTL930X_MISS_SPORT;
 
 	if (pr->dport_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_L4_DPORT))
-		return -1;
+		miss |= RTL930X_MISS_DPORT;
 
 	/* TODO: Check more */
 
-	return 0;
+	return miss;
 }
 
 static int otto_pie_930x_rule_del(struct otto_dsa_priv *priv, int index_from, int index_to);
-
-static bool otto_pie_930x_in6_any(const struct in6_addr *a)
-{
-	return !(a->s6_addr32[0] | a->s6_addr32[1] | a->s6_addr32[2] | a->s6_addr32[3]);
-}
 
 /* Rules are appended behind the last one of a block, so that rules added in
  * order stay in order whatever number of rows each of them takes. Only a full
@@ -2747,53 +2763,24 @@ static int otto_pie_930x_find_slot(struct otto_dsa_priv *priv, int block, int ro
 	return -ENOSPC;
 }
 
-/* A rule on both IPv6 addresses takes two rows that the AND1 bit joins, row
- * 2n with the destination and row 2n + 1 with the source. The bit, the action
- * and the counter are those of row 2n: with the bit on the other row, or on
- * both, a frame that matches one row alone is acted on.
+/* A rule that neither template of a block holds alone, but the two together
+ * do, takes two rows that the AND1 bit joins: row 2n with the first template
+ * and row 2n + 1 with the second, each matching on the fields it has. The
+ * bit, the action and the counter are those of row 2n: with the bit on the
+ * other row, or on both, a frame that matches one row alone is acted on.
  */
-static int otto_pie_930x_rule_add_pair(struct otto_dsa_priv *priv, struct pie_rule *pr,
-				       int min_block, int max_block)
+static int otto_pie_930x_rule_write_pair(struct otto_dsa_priv *priv, struct pie_rule *pr, int idx)
 {
 	struct pie_rule a = *pr, b = *pr;
-	int block, idx = -1, ta = -1, tb = -1, err;
-	u32 t_select;
-
-	memset(&a.sip6_m, 0, sizeof(a.sip6_m));
-	memset(&b.dip6_m, 0, sizeof(b.dip6_m));
-
-	for (block = min_block; block < max_block; block++) {
-		if (priv->pie_failed_blocks & BIT(block))
-			continue;
-		err = regmap_read(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
-		if (err)
-			return err;
-		ta = -1;
-		tb = -1;
-		for (int j = 0; j < 2; j++) {
-			int t = (t_select >> (j * 4)) & 0xf;
-
-			if (ta < 0 && !otto_pie_930x_verify_template(priv, &a, t))
-				ta = j;
-			if (tb < 0 && !otto_pie_930x_verify_template(priv, &b, t))
-				tb = j;
-		}
-		if (ta < 0 || tb < 0)
-			continue;
-		idx = otto_pie_930x_find_slot(priv, block, 2);
-		if (idx >= 0)
-			break;
-	}
-	if (block >= max_block)
-		return -EOPNOTSUPP;
+	int err;
 
 	set_bit(idx, priv->pie_use_bm);
 	set_bit(idx + 1, priv->pie_use_bm);
 
 	a.valid = true;
 	b.valid = true;
-	a.tid = ta;
-	b.tid = tb;
+	a.tid = 0;
+	b.tid = 1;
 	a.tid_m = 1;
 	b.tid_m = 1;
 	a.id = idx;
@@ -2824,10 +2811,11 @@ static int otto_pie_930x_rule_add_pair(struct otto_dsa_priv *priv, struct pie_ru
 
 int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
 {
-	u32 t_select;
-	int idx, block, j, t, err;
+	u32 t_select, miss[2];
+	int idx = -1, block, j = 0, err;
 	int min_block = 0;
 	int max_block = priv->r->n_pie_blocks / 2;
+	bool pair = false;
 
 	if (pr->is_egress) {
 		min_block = max_block;
@@ -2838,11 +2826,6 @@ int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
 	mutex_lock(&priv->pie_mutex);
 
 	pr->and_pair = false;
-	if (pr->is_ipv6 && !otto_pie_930x_in6_any(&pr->sip6_m) &&
-	    !otto_pie_930x_in6_any(&pr->dip6_m)) {
-		err = otto_pie_930x_rule_add_pair(priv, pr, min_block, max_block);
-		goto out_unlock;
-	}
 
 	for (block = min_block; block < max_block; block++) {
 		if (priv->pie_failed_blocks & BIT(block))
@@ -2850,23 +2833,25 @@ int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
 		err = regmap_read(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
 		if (err)
 			goto out_unlock;
-		for (j = 0; j < 2; j++) {
-			t = (t_select >> (j * 4)) & 0xf;
-			pr_debug("Testing block %d, template %d, template id %d\n", block, j, t);
-			pr_debug("%s: %08x\n",
-				 __func__, t_select);
-			idx = otto_pie_930x_verify_template(priv, pr, t);
-			if (!idx)
-				idx = otto_pie_930x_find_slot(priv, block, 1);
-			if (idx >= 0)
-				break;
-		}
-		if (j < 2)
+		for (j = 0; j < 2; j++)
+			miss[j] = otto_pie_930x_missing(pr, (t_select >> (j * 4)) & 0xf);
+
+		pair = miss[0] && miss[1];
+		if (pair && (miss[0] & miss[1]))
+			continue;
+		j = miss[0] ? 1 : 0;
+		idx = otto_pie_930x_find_slot(priv, block, pair ? 2 : 1);
+		if (idx >= 0)
 			break;
 	}
 
 	if (block >= max_block) {
 		err = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+
+	if (pair) {
+		err = otto_pie_930x_rule_write_pair(priv, pr, idx);
 		goto out_unlock;
 	}
 
