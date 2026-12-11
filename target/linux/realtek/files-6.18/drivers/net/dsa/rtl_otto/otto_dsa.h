@@ -270,6 +270,7 @@ struct pie_rule {
 	bool cond_and1;		/* And this rule 2n with the next rule 2n+1 in same block */
 	bool and_pair;		/* The rule takes two rows, id and id + 1 */
 	bool no_action;		/* Row of a pair that only matches */
+	bool log_only;		/* Counts and decides nothing, keeps later rows of its block out */
 	bool cond_and2;		/* And this rule m in block 2n with rule m in block 2n+1 */
 	bool ivalid;
 
@@ -312,6 +313,7 @@ struct pie_rule {
 	u16 icmp_igmp;
 	u16 tcp_info;
 	u16 dsap_ssap;		/* Destination / Source Service Access Point bytes (802.3) */
+	u16 fwd_vid;		/* VLAN the frame is forwarded in, after routing */
 
 	u64 spm_m;
 	u16 otag_m;
@@ -330,6 +332,7 @@ struct pie_rule {
 	u16 icmp_igmp_m;
 	u16 tcp_info_m;
 	u16 dsap_ssap_m;
+	u16 fwd_vid_m;
 
 	/* Data associated with actions */
 	u8 fwd_act;		/* Type of forwarding action */

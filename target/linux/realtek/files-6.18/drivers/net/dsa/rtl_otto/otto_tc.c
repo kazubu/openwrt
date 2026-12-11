@@ -41,14 +41,16 @@ struct rtl83xx_flow {
 
 /* What a flower rule is bound to. A rule on a port matches the frames that
  * come in on it. A rule on the bridge matches on every port, a VLAN ACL when
- * it names a VLAN. A rule on a VLAN device of the bridge is a router ACL: it
- * matches the frames of that VLAN that are addressed to the device's MAC,
- * the ones the switch routes or takes itself.
+ * it names a VLAN. A rule on a VLAN device of the bridge is a router ACL: on
+ * ingress it matches the frames of that VLAN that are addressed to the
+ * device's MAC, the ones the switch routes or takes itself, and on egress
+ * the frames the switch routes into that VLAN.
  */
 struct otto_tc_bind {
 	int port;		/* ingress port, -1 for any */
 	int vid;		/* VLAN, -1 for none */
 	const u8 *dmac;		/* destination MAC, NULL for none */
+	bool egress;		/* of the VLAN, routed into it */
 };
 
 struct otto_tc_indr {
@@ -58,6 +60,7 @@ struct otto_tc_indr {
 	struct flow_block *block;	/* tc and nftables each bring their own */
 	int vid;
 	bool router;
+	bool egress;
 	u8 mac[ETH_ALEN];
 };
 
@@ -527,7 +530,9 @@ static int otto_tc_rules_show(struct seq_file *m, void *v)
 		else
 			seq_puts(m, "any ");
 
-		if (pr->itag_m)
+		if (pr->fwd_vid_m)
+			seq_printf(m, "out:%d ", pr->fwd_vid & VLAN_VID_MASK);
+		else if (pr->itag_m)
 			seq_printf(m, "%d ", pr->itag & VLAN_VID_MASK);
 		else
 			seq_puts(m, "- ");
@@ -596,7 +601,7 @@ static int otto_tc_rules_show(struct seq_file *m, void *v)
 			seq_puts(m, "drop ");
 		else if (pr->mir_sel)
 			seq_puts(m, "mirror ");
-		else if (pr->fwd_sel && pr->fwd_act == PIE_ACT_PERMIT)
+		else if (pr->log_only || (pr->fwd_sel && pr->fwd_act == PIE_ACT_PERMIT))
 			seq_puts(m, "permit ");
 		else if (pr->fwd_sel && pr->fwd_act == PIE_ACT_REDIRECT_TO_PORT &&
 			 pr->fwd_data == priv->r->cpu_port)
@@ -761,10 +766,12 @@ static void otto_tc_flow_link(struct otto_dsa_priv *priv, struct rtl83xx_flow *f
 	list_add_tail(&flow->list, &priv->tc_flow_list);
 }
 
-/* Blocks 0-5 share one pair of templates, see otto_pie_930x_init() */
+/* The blocks that share one pair of templates, see otto_pie_930x_init() */
 static int otto_tc_flow_region(const struct rtl83xx_flow *flow)
 {
-	return flow->rule.id / PIE_BLOCK_SIZE >= 6;
+	int block = flow->rule.id / PIE_BLOCK_SIZE;
+
+	return (block >= RTL930X_PIE_EGRESS_BLOCK) + (block >= RTL930X_PIE_IP6_BLOCK);
 }
 
 /* The rule at the lowest index wins, and a new rule takes the first free
@@ -905,10 +912,10 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 		goto out_unlock;
 	}
 
-	/* A router ACL takes frames for the MAC of its device, and no broadcast
-	 * frame is among them
+	/* A router ACL takes frames for the MAC of its device, and on egress
+	 * the ones the switch routed: no broadcast frame is among them
 	 */
-	may_match_bcast = !bind->dmac && otto_tc_flower_may_match_bcast(f);
+	may_match_bcast = !bind->dmac && !bind->egress && otto_tc_flower_may_match_bcast(f);
 	err = otto_tc_bind_check(priv, bind, may_match_bcast, f->common.extack);
 	if (err)
 		goto out_unlock;
@@ -962,11 +969,34 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 			err = -EOPNOTSUPP;
 			goto out_remove;
 		}
-		flow->rule.itag = bind->vid;
-		flow->rule.itag_m = VLAN_VID_MASK;
+		if (!bind->egress) {
+			flow->rule.itag = bind->vid;
+			flow->rule.itag_m = VLAN_VID_MASK;
+		}
 	}
 
-	if (bind->dmac) {
+	if (bind->egress) {
+		/* What the switch routes into the VLAN: addressed to the router
+		 * and forwarded in the VLAN. The rule can drop or let pass.
+		 */
+		if (!is_zero_ether_addr(flow->rule.dmac_m)) {
+			NL_SET_ERR_MSG_MOD(f->common.extack, "no destination MAC on egress");
+			err = -EOPNOTSUPP;
+			goto out_remove;
+		}
+		if (!flow->rule.drop &&
+		    !(flow->rule.fwd_sel && flow->rule.fwd_act == PIE_ACT_PERMIT)) {
+			NL_SET_ERR_MSG_MOD(f->common.extack, "only drop and pass on egress");
+			err = -EOPNOTSUPP;
+			goto out_remove;
+		}
+		flow->rule.is_egress = true;
+		flow->rule.phase = PHASE_IACL;
+		flow->rule.dmac_hit_sw = true;
+		flow->rule.dmac_hit_sw_m = true;
+		flow->rule.fwd_vid = bind->vid;
+		flow->rule.fwd_vid_m = VLAN_VID_MASK;
+	} else if (bind->dmac) {
 		if (!is_zero_ether_addr(flow->rule.dmac_m)) {
 			NL_SET_ERR_MSG_MOD(f->common.extack, "the device gives the destination MAC");
 			err = -EOPNOTSUPP;
@@ -983,6 +1013,19 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 			ether_addr_copy(flow->rule.dmac, bind->dmac);
 			eth_broadcast_addr(flow->rule.dmac_m);
 		}
+	}
+
+	/* A frame can match a rule on egress and one on ingress with IPv6
+	 * addresses, which the hardware looks up side by side: a drop of
+	 * either stands, unless the other one's action is to forward. So a
+	 * permit of these has no action. It still is the one rule of its
+	 * blocks that matches, which is all a permit is for.
+	 */
+	if (priv->family_id == RTL9300_FAMILY_ID &&
+	    (flow->rule.is_egress || flow->rule.is_ipv6) && flow->rule.fwd_sel &&
+	    flow->rule.fwd_act == PIE_ACT_PERMIT) {
+		flow->rule.fwd_sel = false;
+		flow->rule.log_only = true;
 	}
 
 	/* Where the PIE rule ID is also the LOG table counter ID (RTL930x), the
@@ -1138,6 +1181,7 @@ static int otto_tc_indr_block_cb(enum tc_setup_type type, void *type_data, void 
 		.port = -1,
 		.vid = indr->vid,
 		.dmac = indr->router ? indr->mac : NULL,
+		.egress = indr->egress,
 	};
 
 	if (type != TC_SETUP_CLSFLOWER)
@@ -1200,13 +1244,18 @@ static int otto_tc_indr_setup_cb(struct net_device *dev, struct Qdisc *sch, void
 	struct otto_dsa_priv *priv = cb_priv;
 	struct flow_block_cb *block_cb;
 	struct otto_tc_indr *indr;
-	bool router = false;
+	bool router = false, egress;
 	int vid = -1;
 
 	if (!dev || type != TC_SETUP_BLOCK)
 		return -EOPNOTSUPP;
 
-	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+	egress = f->binder_type == FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS;
+	if (!egress && f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+		return -EOPNOTSUPP;
+
+	/* What leaves the bridge itself is no one set of frames in hardware */
+	if (egress && !is_vlan_dev(dev))
 		return -EOPNOTSUPP;
 
 	if (is_vlan_dev(dev)) {
@@ -1234,6 +1283,7 @@ static int otto_tc_indr_setup_cb(struct net_device *dev, struct Qdisc *sch, void
 		indr->block = f->block;
 		indr->vid = vid;
 		indr->router = router;
+		indr->egress = egress;
 		ether_addr_copy(indr->mac, dev->dev_addr);
 
 		block_cb = flow_indr_block_cb_alloc(otto_tc_indr_block_cb, indr, indr,

@@ -25,6 +25,14 @@
  */
 #define RTL839X_PIE_CUTLINE	9
 
+/* The RTL930x blocks of the flower rules, see otto_pie_930x_init(): ingress
+ * rules without IPv6 addresses, then the rules on the egress of a VLAN device,
+ * then ingress rules with IPv6 addresses.
+ */
+#define RTL930X_PIE_EGRESS_BLOCK	6
+#define RTL930X_PIE_IP6_BLOCK		7
+#define RTL930X_PIE_FLOWER_BLOCKS	9
+
 struct pie_rule;
 struct otto_dsa_priv;
 
