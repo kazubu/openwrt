@@ -2054,23 +2054,72 @@ static int otto_l3_930x_setup(struct otto_l3_ctrl *ctrl)
 	return 0;
 }
 
+/* The source MAC entry holding @mac, or -1. Called with ctrl->lock held. */
+static int otto_l3_smac_find(struct otto_l3_ctrl *ctrl, u64 mac)
+{
+	for (int i = 0; i < MAX_SMACS; i++)
+		if (ctrl->smac_refs[i] && ctrl->smacs[i] == mac)
+			return i;
+
+	return -1;
+}
+
+/* Takes a hold on the source MAC entry for @mac, writing one if none has it.
+ * The interfaces of one MAC share an entry, so there can be more of them than
+ * there are entries. Called with ctrl->lock held.
+ */
+static int otto_l3_smac_get(struct otto_l3_ctrl *ctrl, u64 mac)
+{
+	int idx = otto_l3_smac_find(ctrl, mac);
+	int err;
+
+	if (idx >= 0) {
+		ctrl->smac_refs[idx]++;
+		return idx;
+	}
+
+	for (idx = 0; idx < MAX_SMACS; idx++)
+		if (!ctrl->smac_refs[idx])
+			break;
+	if (idx == MAX_SMACS)
+		return -ENOSPC;
+
+	err = ctrl->cfg->set_smac(ctrl, idx, mac);
+	if (err)
+		return err;
+
+	ctrl->smacs[idx] = mac;
+	ctrl->smac_refs[idx] = 1;
+
+	return idx;
+}
+
+/* Called with ctrl->lock held */
+static void otto_l3_smac_put(struct otto_l3_ctrl *ctrl, int idx)
+{
+	if (--ctrl->smac_refs[idx])
+		return;
+
+	ctrl->smacs[idx] = 0;
+	if (ctrl->cfg->set_smac(ctrl, idx, 0))
+		dev_err(ctrl->dev, "source MAC %d not cleared\n", idx);
+}
+
 static int otto_l3_alloc_egress_intf(struct otto_l3_ctrl *ctrl, u64 mac, int vlan,
 				    u8 mtu_id)
 {
 	struct otto_l3_intf intf = {};
-	int free_mac = -1, err;
-	u64 m;
+	int free = -1, smac, err;
 
 	mutex_lock(ctrl->lock);
-	for (int i = 0; i < MAX_SMACS; i++) {
-		/* A source MAC that cannot be read is neither free nor a match */
-		if (ctrl->cfg->get_smac(ctrl, i, &m))
-			continue;
-		if (free_mac < 0 && !m) {
-			free_mac = i;
+	for (int i = 0; i < MAX_INTFS; i++) {
+		if (!ctrl->intf_refs[i]) {
+			if (free < 0)
+				free = i;
 			continue;
 		}
-		if (m == mac && ctrl->interfaces[i].vid == vlan &&
+		if (ctrl->smacs[ctrl->interfaces[i].smac_idx] == mac &&
+		    ctrl->interfaces[i].vid == vlan &&
 		    ctrl->interfaces[i].ip4_mtu_id == mtu_id) {
 			dev_dbg(ctrl->dev, "reusing egress interface %d for VLAN %d\n",
 				i, vlan);
@@ -2080,41 +2129,73 @@ static int otto_l3_alloc_egress_intf(struct otto_l3_ctrl *ctrl, u64 mac, int vla
 		}
 	}
 
-	if (free_mac < 0) {
+	if (free < 0) {
 		dev_err(ctrl->dev, "No free egress interface, cannot offload\n");
 		mutex_unlock(ctrl->lock);
 		return -ENOSPC;
 	}
 
+	smac = otto_l3_smac_get(ctrl, mac);
+	if (smac < 0) {
+		dev_err(ctrl->dev, "No source MAC entry for egress interface %d: %d\n",
+			free, smac);
+		mutex_unlock(ctrl->lock);
+		return smac;
+	}
+
 	/* Set up default egress interface 1 */
 	intf.vid = vlan;
-	intf.smac_idx = free_mac;
+	intf.smac_idx = smac;
 	intf.ip4_mtu_id = intf.ip6_mtu_id = mtu_id;
 	intf.ttl_scope = 1; /* TTL */
 	intf.hl_scope = 1;  /* Hop Limit */
 	intf.ip4_icmp_redirect = intf.ip6_icmp_redirect = 2;  /* FORWARD */
 	intf.ip4_pbr_icmp_redirect = intf.ip6_pbr_icmp_redirect = 2; /* FORWARD; */
-	dev_dbg(ctrl->dev, "new egress interface %d for VLAN %d\n", free_mac, vlan);
-	err = ctrl->cfg->set_egress_intf(ctrl, free_mac, &intf);
+	dev_dbg(ctrl->dev, "new egress interface %d for VLAN %d\n", free, vlan);
+	err = ctrl->cfg->set_egress_intf(ctrl, free, &intf);
 	if (err) {
+		otto_l3_smac_put(ctrl, smac);
 		mutex_unlock(ctrl->lock);
 		return err;
 	}
-	ctrl->interfaces[free_mac] = intf;
-
-	/* An interface whose source MAC was not written stays free */
-	err = ctrl->cfg->set_smac(ctrl, free_mac, mac);
-	if (err) {
-		dev_err(ctrl->dev, "source MAC of egress interface %d not written: %d\n",
-			free_mac, err);
-		mutex_unlock(ctrl->lock);
-		return err;
-	}
-	ctrl->intf_refs[free_mac]++;
+	ctrl->interfaces[free] = intf;
+	ctrl->intf_refs[free]++;
 
 	mutex_unlock(ctrl->lock);
 
-	return free_mac;
+	return free;
+}
+
+/* Gives an egress interface another source MAC. Where the interface alone
+ * names its entry and no entry has the new MAC, the entry takes it in place,
+ * which needs no free one. Called with ctrl->lock held.
+ */
+static int otto_l3_intf_set_mac(struct otto_l3_ctrl *ctrl, int if_id, u64 mac)
+{
+	struct otto_l3_intf intf = ctrl->interfaces[if_id];
+	int old = intf.smac_idx, err;
+
+	if (otto_l3_smac_find(ctrl, mac) < 0 && ctrl->smac_refs[old] == 1) {
+		err = ctrl->cfg->set_smac(ctrl, old, mac);
+		if (!err)
+			ctrl->smacs[old] = mac;
+		return err;
+	}
+
+	err = otto_l3_smac_get(ctrl, mac);
+	if (err < 0)
+		return err;
+
+	intf.smac_idx = err;
+	err = ctrl->cfg->set_egress_intf(ctrl, if_id, &intf);
+	if (err) {
+		otto_l3_smac_put(ctrl, intf.smac_idx);
+		return err;
+	}
+	ctrl->interfaces[if_id] = intf;
+	otto_l3_smac_put(ctrl, old);
+
+	return 0;
 }
 
 /* Row 0 is not used, see otto_l3_930x_setup(). */
@@ -3436,16 +3517,15 @@ struct otto_l3_route_src {
 	unsigned int members;
 };
 
-/* Drops a hold on an egress interface, and frees one no route holds any
- * more by zeroing its source MAC, which is what otto_l3_alloc_egress_intf()
- * takes for a free one.
+/* Drops a hold on an egress interface. One no route holds any more is free,
+ * and gives up its source MAC entry.
  */
 static void otto_l3_intf_put(struct otto_l3_ctrl *ctrl, int if_id)
 {
 	mutex_lock(ctrl->lock);
 
-	if (if_id >= 0 && !--ctrl->intf_refs[if_id] && ctrl->cfg->set_smac(ctrl, if_id, 0))
-		dev_err(ctrl->dev, "egress interface %d not freed\n", if_id);
+	if (if_id >= 0 && !--ctrl->intf_refs[if_id])
+		otto_l3_smac_put(ctrl, ctrl->interfaces[if_id].smac_idx);
 
 	mutex_unlock(ctrl->lock);
 }
@@ -3746,12 +3826,12 @@ static void otto_l3_egress_sync(struct work_struct *work)
 	struct net_device *dev;
 	bool kept = false;
 	int if_id, old;
-	u64 mac, m;
+	u64 mac;
 
 	rtnl_lock();
 	mutex_lock(&ctrl->resource_lock);
 
-	/* A source MAC of zero is how a free interface is told apart */
+	/* A source MAC entry of zero is a free one */
 	dev = __dev_get_by_index(&init_net, ew->ifindex);
 	if (!dev || !is_valid_ether_addr(dev->dev_addr))
 		goto out;
@@ -3768,7 +3848,7 @@ static void otto_l3_egress_sync(struct work_struct *work)
 			continue;
 
 		old = r->nh.if_id;
-		if (!ctrl->cfg->get_smac(ctrl, old, &m) && m == mac)
+		if (ctrl->smacs[ctrl->interfaces[old].smac_idx] == mac)
 			continue;
 
 		/* An interface that only routes out of this device takes the
@@ -3776,7 +3856,7 @@ static void otto_l3_egress_sync(struct work_struct *work)
 		 */
 		if (otto_l3_intf_only_dev(ctrl, old, dev->ifindex)) {
 			mutex_lock(ctrl->lock);
-			if (ctrl->cfg->set_smac(ctrl, old, mac))
+			if (otto_l3_intf_set_mac(ctrl, old, mac))
 				kept = true;
 			mutex_unlock(ctrl->lock);
 			continue;

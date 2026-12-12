@@ -14,6 +14,8 @@
 
 struct seq_file;
 
+/* An RTL930x has 128 egress interfaces, and 64 source MACs for them to name */
+#define MAX_INTFS 128
 #define MAX_SMACS 64
 #define MAX_DMACS 2048
 #define MAX_ROUTER_MACS 64
@@ -223,8 +225,10 @@ struct otto_l3_ctrl {
 	struct list_head rmac_devs;	/* devices router MACs follow */
 	DECLARE_BITMAP(route_use_bm, MAX_ROUTES);
 	DECLARE_BITMAP(host_route_use_bm, MAX_HOST_ROUTES);
-	struct otto_l3_intf interfaces[MAX_SMACS];
-	unsigned int intf_refs[MAX_SMACS];	/* routes holding each */
+	struct otto_l3_intf interfaces[MAX_INTFS];
+	unsigned int intf_refs[MAX_INTFS];	/* routes holding each */
+	u64 smacs[MAX_SMACS];			/* MAC of each source MAC entry */
+	unsigned int smac_refs[MAX_SMACS];	/* egress interfaces naming each */
 	struct otto_l3_dmac *dmacs;		/* what each DMAC entry holds */
 	unsigned int *dmac_refs;		/* routes holding each */
 	u64 switch_macs[MAX_SWITCH_MACS];	/* MAC of each switch MAC entry */
