@@ -4062,9 +4062,12 @@ static int otto_l3_fib_del_v4(struct otto_l3_ctrl *ctrl, struct fib_entry_notifi
 	ipv6_addr_set_v4mapped(nh->fib_nh_gw4, &gw);
 
 	if (!route || !ipv6_addr_equal(&route->gw_ip, &gw)) {
-		dev_err(ctrl->dev, "no route %pI4/%d via %pI4\n",
+		/* A route that found no egress interface or no entry was
+		 * reported as failed when it was added, and left nothing here
+		 */
+		dev_dbg(ctrl->dev, "no route %pI4/%d via %pI4\n",
 			&info->dst, info->dst_len, &nh->fib_nh_gw4);
-		return -ENOENT;
+		return 0;
 	}
 	dev_dbg(ctrl->dev, "found a route with id %d, nh-id %d\n",
 		route->id, route->nh.id);
