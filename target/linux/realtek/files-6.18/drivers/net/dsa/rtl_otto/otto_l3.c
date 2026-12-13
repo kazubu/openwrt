@@ -4381,6 +4381,51 @@ static int otto_l3_fib_check_v4(struct otto_l3_ctrl *ctrl,
  * nothing else matches reaches the CPU through the catch-all row, or on
  * RTL839x as a frame addressed to the switch.
  */
+/* A /32 or a /128 is a host entry where the host table has a place for it: an
+ * address has two buckets of six slots there, of which an IPv4 entry takes one
+ * and an IPv6 entry three, and the ids are shared by both families. One that
+ * finds none takes rows of the prefix table as any other prefix does, and so
+ * does one whose destination another table's route already holds there, which
+ * a host entry would take the packets from.
+ */
+static int otto_l3_host_kind(struct otto_l3_ctrl *ctrl, u8 type, u32 dst,
+			     const struct in6_addr *dst6, int plen)
+{
+	bool v6 = type == ROUTE_TYPE_IP6UC;
+	struct otto_l3_route *q, *key;
+	int kind = ROUTE_PREFIX;
+
+	if (plen != (v6 ? 128 : 32) || !ctrl->cfg->host_route_write)
+		return ROUTE_PREFIX;
+
+	if (!ctrl->cfg->find_slot)
+		return v6 ? ROUTE_PREFIX : ROUTE_HOST;
+
+	if (bitmap_full(ctrl->host_route_use_bm, MAX_HOST_ROUTES))
+		return ROUTE_PREFIX;
+
+	list_for_each_entry(q, &ctrl->routes_list, list)
+		if (!q->is_host_route && q->attr.type == type && q->prefix_len == plen &&
+		    (v6 ? ipv6_addr_equal(&q->dst_ip6, dst6) : q->dst_ip == dst))
+			return ROUTE_PREFIX;
+
+	key = kzalloc(sizeof(*key), GFP_KERNEL);
+	if (!key)
+		return ROUTE_PREFIX;
+
+	key->attr.type = type;
+	if (v6)
+		key->dst_ip6 = *dst6;
+	else
+		key->dst_ip = dst;
+	if (ctrl->cfg->find_slot(ctrl, key, true) >= 0 ||
+	    ctrl->cfg->find_slot(ctrl, key, false) >= 0)
+		kind = ROUTE_HOST;
+	kfree(key);
+
+	return kind;
+}
+
 static void otto_l3_fib_trap_v4(struct otto_l3_ctrl *ctrl, struct fib_entry_notifier_info *info)
 {
 	struct otto_l3_route *route;
@@ -4391,8 +4436,8 @@ static void otto_l3_fib_trap_v4(struct otto_l3_ctrl *ctrl, struct fib_entry_noti
 
 	ipv6_addr_set_v4mapped(0, &gw);
 	route = otto_l3_route_alloc(ctrl, &gw,
-				    info->dst_len == 32 && ctrl->cfg->host_route_write ?
-				    ROUTE_HOST : ROUTE_PREFIX);
+				    otto_l3_host_kind(ctrl, ROUTE_TYPE_IP4UC, info->dst, NULL,
+						      info->dst_len));
 	if (!route) {
 		dev_err(ctrl->dev, "no row to trap %pI4/%d\n", &info->dst, info->dst_len);
 		otto_l3_fib4_info_failed(info);
@@ -4509,8 +4554,8 @@ static int otto_l3_fib_add_v4(struct otto_l3_ctrl *ctrl, struct fib_entry_notifi
 	/* Allocate route or host-route entry (if hardware supports this) */
 	ipv6_addr_set_v4mapped(nh->fib_nh_gw4, &gw);
 	route = otto_l3_route_alloc(ctrl, &gw,
-				    info->dst_len == 32 && ctrl->cfg->host_route_write ?
-				    ROUTE_HOST : ROUTE_PREFIX);
+				    otto_l3_host_kind(ctrl, ROUTE_TYPE_IP4UC, info->dst, NULL,
+						      info->dst_len));
 
 	if (route)
 		dev_dbg(ctrl->dev, "route allocated for gw %pI4\n", &nh->fib_nh_gw4);
@@ -4710,42 +4755,6 @@ static int otto_l3_fib_check_v6(struct otto_l3_ctrl *ctrl, struct fib6_info *rt,
  * every address of the box does, and each costs an entry, which on RTL930x
  * is three rows.
  */
-/* A /128 is a host entry, as a /32 is, where the host table has a place for
- * it: an IPv6 entry takes three of the six slots of its bucket, and the ids
- * are shared with IPv4. One that finds none takes rows of the prefix table
- * as any other prefix does, and so does one whose destination another table's
- * route already holds there, which a host entry would take the packets from.
- */
-static int otto_l3_v6_kind(struct otto_l3_ctrl *ctrl, const struct in6_addr *dst, int plen)
-{
-	struct otto_l3_route *q, *key;
-	int kind = ROUTE_PREFIX;
-
-	if (plen != 128 || !ctrl->cfg->host_route_write || !ctrl->cfg->find_slot)
-		return ROUTE_PREFIX;
-
-	if (bitmap_full(ctrl->host_route_use_bm, MAX_HOST_ROUTES))
-		return ROUTE_PREFIX;
-
-	list_for_each_entry(q, &ctrl->routes_list, list)
-		if (!q->is_host_route && q->attr.type == ROUTE_TYPE_IP6UC &&
-		    q->prefix_len == 128 && ipv6_addr_equal(&q->dst_ip6, dst))
-			return ROUTE_PREFIX;
-
-	key = kzalloc(sizeof(*key), GFP_KERNEL);
-	if (!key)
-		return ROUTE_PREFIX;
-
-	key->attr.type = ROUTE_TYPE_IP6UC;
-	key->dst_ip6 = *dst;
-	if (ctrl->cfg->find_slot(ctrl, key, true) >= 0 ||
-	    ctrl->cfg->find_slot(ctrl, key, false) >= 0)
-		kind = ROUTE_HOST;
-	kfree(key);
-
-	return kind;
-}
-
 static int otto_l3_fib_trap_v6(struct otto_l3_ctrl *ctrl, struct fib6_info *rt,
 			       unsigned int members)
 {
@@ -4769,7 +4778,8 @@ static int otto_l3_fib_trap_v6(struct otto_l3_ctrl *ctrl, struct fib6_info *rt,
 		otto_l3_route_teardown(ctrl, route);
 
 	route = otto_l3_route_alloc(ctrl, &in6addr_any,
-				    otto_l3_v6_kind(ctrl, &rt->fib6_dst.addr, rt->fib6_dst.plen));
+				    otto_l3_host_kind(ctrl, ROUTE_TYPE_IP6UC, 0, &rt->fib6_dst.addr,
+					      rt->fib6_dst.plen));
 	if (!route) {
 		dev_err(ctrl->dev, "no row to trap %pI6c/%d\n",
 			&rt->fib6_dst.addr, rt->fib6_dst.plen);
@@ -5109,7 +5119,8 @@ static int otto_l3_fib_add_v6(struct otto_l3_ctrl *ctrl, struct fib6_entry_notif
 	vlan = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : 0;
 
 	route = otto_l3_route_alloc(ctrl, gw,
-				    otto_l3_v6_kind(ctrl, &rt->fib6_dst.addr, rt->fib6_dst.plen));
+				    otto_l3_host_kind(ctrl, ROUTE_TYPE_IP6UC, 0, &rt->fib6_dst.addr,
+					      rt->fib6_dst.plen));
 	if (!route) {
 		dev_err(ctrl->dev, "could not allocate a route for gw %pI6c\n", gw);
 		goto out_failed;
@@ -5701,7 +5712,8 @@ static void otto_l3_neigh_route_sync(struct otto_l3_ctrl *ctrl,
 		return;
 	vlan = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : 0;
 
-	route = otto_l3_route_alloc(ctrl, &nw->gw_addr, ROUTE_HOST);
+	route = otto_l3_route_alloc(ctrl, &nw->gw_addr,
+				    otto_l3_host_kind(ctrl, nw->type, dst, &nw->gw_addr, plen));
 	if (!route)
 		return;
 
