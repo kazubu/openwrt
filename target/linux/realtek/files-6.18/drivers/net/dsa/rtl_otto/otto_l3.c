@@ -485,6 +485,9 @@ static int otto_l3_83xx_route_write(struct otto_l3_ctrl *ctrl, int idx, struct o
 	return err;
 }
 
+/* Row 0 is not used, see otto_l3_930x_setup(). */
+#define FIRST_PREFIX_ROW	1
+
 /* A rule holds nothing its route does not, and counts its packets apart from
  * it, so a move writes the routes again at their new rows. The routes still
  * name the rows they leave. The ranges overlap by one row per insertion or
@@ -521,6 +524,11 @@ static int otto_l3_83xx_v6_slot_to_row(struct otto_l3_ctrl *ctrl, int slot)
 static int otto_l3_83xx_v6_row_to_slot(struct otto_l3_ctrl *ctrl, int row)
 {
 	return PIE_ROUTE_ROWS - 1 - row;
+}
+
+static int otto_l3_83xx_v4_pos_to_row(struct otto_l3_ctrl *ctrl, int pos, int v6_routes)
+{
+	return pos < PIE_ROUTE_ROWS - FIRST_PREFIX_ROW - v6_routes ? FIRST_PREFIX_ROW + pos : -1;
 }
 
 /* Whether a rule read back matches the destination and mask of the route */
@@ -1543,6 +1551,11 @@ static int otto_l3_930x_route_rows_move(struct otto_l3_ctrl *ctrl, int dst, int 
  * there against the IPv4 rows, which run upwards from FIRST_PREFIX_ROW (Realtek
  * GPL SDK, dal_longan_l3.c: L3_ROUTE_TBL_USED, IS_L3_ROUTE_IPV6_IDX_VALID and
  * L3_ROUTE_IPV6_IDX_MAX).
+ *
+ * An IPv4 route matches in any row, also in one between IPv6 routes. So the
+ * IPv4 routes that find no row below the IPv6 routes go on in the rows those
+ * leave free: the last two of every eight, and the first three of the eight
+ * that hold a single IPv6 route.
  */
 #define V6_PREFIX_ROWS		3
 #define FIRST_V6_ROW		(MAX_ROUTES - 1 - 4)
@@ -1555,6 +1568,22 @@ static int otto_l3_930x_v6_slot_to_row(struct otto_l3_ctrl *ctrl, int slot)
 static int otto_l3_930x_v6_row_to_slot(struct otto_l3_ctrl *ctrl, int row)
 {
 	return 2 * (FIRST_V6_ROW / 8 - row / 8) + (row % 8 ? 0 : 1);
+}
+
+static int otto_l3_930x_v4_pos_to_row(struct otto_l3_ctrl *ctrl, int pos, int v6_routes)
+{
+	int blocks = DIV_ROUND_UP(v6_routes, 2);
+	int low = MAX_ROUTES - 8 * blocks;
+	int below = low - FIRST_PREFIX_ROW + (v6_routes % 2 ? V6_PREFIX_ROWS : 0);
+
+	if (pos < below)
+		return FIRST_PREFIX_ROW + pos;
+
+	pos -= below;
+	if (pos >= 2 * blocks)
+		return -1;
+
+	return low + 8 * (pos / 2) + 2 * V6_PREFIX_ROWS + pos % 2;
 }
 
 /* Write a prefix route into the routing table CAM at position idx
@@ -2198,9 +2227,6 @@ static int otto_l3_intf_set_mac(struct otto_l3_ctrl *ctrl, int if_id, u64 mac)
 	return 0;
 }
 
-/* Row 0 is not used, see otto_l3_930x_setup(). */
-#define FIRST_PREFIX_ROW	1
-
 /* One access at an entry's first row reads or writes the whole entry, so a
  * move copies that row alone
  */
@@ -2216,10 +2242,13 @@ static int otto_l3_v6_slot(struct otto_l3_ctrl *ctrl, int row)
 	return ctrl->cfg->v6_row_to_slot(ctrl, row);
 }
 
-/* The programmed prefix routes of one address family sit in one dense block,
- * longest prefix first, because the hardware answers a lookup with the lowest
- * matching row rather than the most specific one. A lookup carries the entry
- * type, so a block is only ever matched against its own family.
+/* The programmed prefix routes of one address family are kept in the order of
+ * their rows, longest prefix first, because the hardware answers a lookup with
+ * the lowest matching row rather than the most specific one. A lookup carries
+ * the entry type, so a route is only ever matched against its own family. The
+ * IPv6 routes fill their slots without a gap. The IPv4 routes fill positions
+ * without a gap, and the row of a position depends on the number of IPv6
+ * routes.
  */
 static int otto_l3_prefix_rows(struct otto_l3_ctrl *ctrl, u8 type, int min_pref_len)
 {
@@ -2257,11 +2286,102 @@ static void otto_l3_rows_stale(struct otto_l3_ctrl *ctrl, struct otto_l3_route *
 		r->id, row);
 }
 
+static int otto_l3_v4_row(struct otto_l3_ctrl *ctrl, int pos, int v6_routes)
+{
+	return ctrl->cfg->v4_pos_to_row(ctrl, pos, v6_routes);
+}
+
+/* The position of the IPv4 route at a row. The rows rise with the positions. */
+static int otto_l3_v4_pos(struct otto_l3_ctrl *ctrl, int row, int v4_routes, int v6_routes)
+{
+	int lo = 0, hi = v4_routes;
+
+	while (lo < hi) {
+		int mid = (lo + hi) / 2;
+
+		if (otto_l3_v4_row(ctrl, mid, v6_routes) < row)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	return lo;
+}
+
+/* Move the IPv4 routes from the rows they have with `from` IPv6 routes to the
+ * rows they have with `to`. One more IPv6 route takes rows from the IPv4
+ * routes, so each of those moves up or stays, the last one first; one less
+ * gives rows back, and they move down, the first one first. Either way a route
+ * is only written over a row its route has already left. The rows that nothing
+ * moved into still hold a copy of a route that moved, and are cleared: a copy
+ * would go on forwarding after its route is changed or gone. Returns -EAGAIN
+ * when no row was written.
+ */
+static int otto_l3_v4_rows_shift(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r,
+				 int from, int to)
+{
+	int rows = otto_l3_prefix_rows(ctrl, ROUTE_TYPE_IP4UC, 0);
+	struct otto_l3_route *q, *v4 = NULL;
+	int moved = 0, top, err;
+
+	if (!rows || otto_l3_v4_row(ctrl, rows - 1, from) == otto_l3_v4_row(ctrl, rows - 1, to))
+		return 0;
+
+	for (int n = 0; n < rows; n++) {
+		int pos = to > from ? rows - 1 - n : n;
+		int src = otto_l3_v4_row(ctrl, pos, from);
+		int dst = otto_l3_v4_row(ctrl, pos, to);
+
+		if (src == dst)
+			continue;
+
+		err = ctrl->cfg->route_rows_move(ctrl, dst, src, 1);
+		if (err) {
+			if (err == -EIO || moved)
+				otto_l3_rows_stale(ctrl, r, src);
+			return moved ? -EIO : -EAGAIN;
+		}
+		moved++;
+	}
+
+	list_for_each_entry(q, &ctrl->routes_list, list) {
+		if (q->is_host_route || q->attr.type != ROUTE_TYPE_IP4UC ||
+		    q->row < FIRST_PREFIX_ROW)
+			continue;
+
+		q->row = otto_l3_v4_row(ctrl, otto_l3_v4_pos(ctrl, q->row, rows, from), to);
+		v4 = q;
+	}
+
+	/* The rows a new IPv6 route takes are cleared with it, see
+	 * otto_l3_route_place().
+	 */
+	top = otto_l3_v4_row(ctrl, rows - 1, to);
+	for (int pos = rows - 1; v4 && to < from && pos >= 0; pos--) {
+		bool valid = v4->attr.valid;
+		int row = otto_l3_v4_row(ctrl, pos, from);
+
+		if (row <= top)
+			break;
+
+		v4->attr.valid = false;
+		err = ctrl->cfg->route_write(ctrl, row, v4);
+		v4->attr.valid = valid;
+		if (err) {
+			otto_l3_rows_stale(ctrl, r, row);
+			return -EIO;
+		}
+	}
+
+	return 0;
+}
+
 /* Open the row this route belongs at, pushing everything below it down. */
 static int otto_l3_route_place(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r)
 {
-	int below, rows, row, last, v6_rows, err;
+	int below, rows, row, v4_rows, v6_rows, err;
 	struct otto_l3_route *q;
+	bool shifted, valid;
 
 	if (!ctrl->cfg->route_rows_move)
 		return r->id;
@@ -2278,12 +2398,33 @@ static int otto_l3_route_place(struct otto_l3_ctrl *ctrl, struct otto_l3_route *
 	rows = otto_l3_prefix_rows(ctrl, r->attr.type, 0);
 
 	if (r->attr.type == ROUTE_TYPE_IP6UC) {
-		int v4_rows = otto_l3_prefix_rows(ctrl, ROUTE_TYPE_IP4UC, 0);
+		v4_rows = otto_l3_prefix_rows(ctrl, ROUTE_TYPE_IP4UC, 0);
+		row = otto_l3_v6_row(ctrl, rows);
 
-		if (otto_l3_v6_row(ctrl, rows) < FIRST_PREFIX_ROW + v4_rows) {
+		if (row < FIRST_PREFIX_ROW ||
+		    (v4_rows && otto_l3_v4_row(ctrl, v4_rows - 1, rows + 1) < 0)) {
 			dev_err(ctrl->dev, "prefix route table full, %d IPv4 and %d IPv6 routes\n",
 				v4_rows, rows);
 			return -1;
+		}
+
+		shifted = v4_rows && otto_l3_v4_row(ctrl, v4_rows - 1, rows) !=
+				     otto_l3_v4_row(ctrl, v4_rows - 1, rows + 1);
+		if (otto_l3_v4_rows_shift(ctrl, r, rows, rows + 1))
+			return -1;
+
+		/* The slot this opens now holds copies of the IPv4 routes that
+		 * just left it. Nothing below may fail and leave them there.
+		 */
+		if (shifted) {
+			valid = r->attr.valid;
+			r->attr.valid = false;
+			err = ctrl->cfg->route_write(ctrl, row, r);
+			r->attr.valid = valid;
+			if (err) {
+				otto_l3_rows_stale(ctrl, r, row);
+				return -1;
+			}
 		}
 
 		/* Deepest first, so a route is only written over a slot the
@@ -2295,7 +2436,8 @@ static int otto_l3_route_place(struct otto_l3_ctrl *ctrl, struct otto_l3_route *
 			err = ctrl->cfg->route_rows_move(ctrl, otto_l3_v6_row(ctrl, s + 1),
 							 otto_l3_v6_row(ctrl, s), V6_MOVE_ROWS);
 			if (err) {
-				if (err == -EIO || s < rows - 1)
+				if (err == -EIO || s < rows - 1 ||
+				    otto_l3_v4_rows_shift(ctrl, r, rows + 1, rows))
 					otto_l3_rows_stale(ctrl, r, otto_l3_v6_row(ctrl, s));
 				return -1;
 			}
@@ -2312,32 +2454,36 @@ static int otto_l3_route_place(struct otto_l3_ctrl *ctrl, struct otto_l3_route *
 	}
 
 	v6_rows = otto_l3_prefix_rows(ctrl, ROUTE_TYPE_IP6UC, 0);
-	row = FIRST_PREFIX_ROW + below;
-	last = FIRST_PREFIX_ROW + rows;
 
-	if (last >= ctrl->cfg->prefix_rows ||
-	    (v6_rows && otto_l3_v6_row(ctrl, v6_rows - 1) <= last)) {
+	if (otto_l3_v4_row(ctrl, rows, v6_rows) < 0) {
 		dev_err(ctrl->dev, "prefix route table full, %d IPv4 and %d IPv6 routes\n",
 			rows, v6_rows);
 		return -1;
 	}
 
-	if (row < last) {
-		/* A move that fails partway leaves the block half shifted, and
-		 * the rows the list names would no longer be the rows that hold
-		 * them. One that wrote nothing leaves the table as it was.
-		 */
-		err = ctrl->cfg->route_rows_move(ctrl, row + 1, row, last - row);
+	/* Last first, as for IPv6. A move that fails after another leaves the
+	 * routes half shifted, and the rows the list names would no longer be
+	 * the rows that hold them. One that wrote nothing leaves the table as
+	 * it was.
+	 */
+	for (int pos = rows - 1; pos >= below; pos--) {
+		err = ctrl->cfg->route_rows_move(ctrl, otto_l3_v4_row(ctrl, pos + 1, v6_rows),
+						 otto_l3_v4_row(ctrl, pos, v6_rows), 1);
 		if (err) {
-			if (err == -EIO)
-				otto_l3_rows_stale(ctrl, r, row);
+			if (err == -EIO || pos < rows - 1)
+				otto_l3_rows_stale(ctrl, r, otto_l3_v4_row(ctrl, pos, v6_rows));
 			return -1;
 		}
+	}
 
-		list_for_each_entry(q, &ctrl->routes_list, list)
-			if (!q->is_host_route && q->attr.type == r->attr.type &&
-			    q->row >= row)
-				q->row++;
+	row = otto_l3_v4_row(ctrl, below, v6_rows);
+
+	list_for_each_entry(q, &ctrl->routes_list, list) {
+		if (q->is_host_route || q->attr.type != r->attr.type || q->row < row)
+			continue;
+
+		below = otto_l3_v4_pos(ctrl, q->row, rows, v6_rows);
+		q->row = otto_l3_v4_row(ctrl, below + 1, v6_rows);
 	}
 
 	return row;
@@ -2346,8 +2492,8 @@ static int otto_l3_route_place(struct otto_l3_ctrl *ctrl, struct otto_l3_route *
 /* Close the row this route leaves behind, pulling everything below it up. */
 static void otto_l3_route_compact(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r)
 {
+	int rows, last, v6_rows, pos;
 	struct otto_l3_route *q;
-	int rows, last;
 
 	if (!ctrl->cfg->route_rows_move || r->row < FIRST_PREFIX_ROW ||
 	    ctrl->prefix_rows_stale)
@@ -2362,8 +2508,6 @@ static void otto_l3_route_compact(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 		int slot = otto_l3_v6_slot(ctrl, r->row);
 
 		last = otto_l3_v6_row(ctrl, rows - 1);
-		if (slot >= rows - 1)
-			return;
 
 		for (int s = slot + 1; s < rows; s++)
 			if (ctrl->cfg->route_rows_move(ctrl, otto_l3_v6_row(ctrl, s - 1),
@@ -2376,20 +2520,44 @@ static void otto_l3_route_compact(struct otto_l3_ctrl *ctrl, struct otto_l3_rout
 			if (!q->is_host_route && q->attr.type == r->attr.type &&
 			    q->row >= FIRST_PREFIX_ROW && q->row < r->row)
 				q->row = otto_l3_v6_row(ctrl, otto_l3_v6_slot(ctrl, q->row) - 1);
-	} else {
-		last = FIRST_PREFIX_ROW + rows - 1;
-		if (r->row >= last)
-			return;
 
-		if (ctrl->cfg->route_rows_move(ctrl, r->row, r->row + 1, last - r->row)) {
-			otto_l3_rows_stale(ctrl, r, r->row);
+		/* The last slot now holds a copy of the route that left it,
+		 * or the leaving route itself.
+		 */
+		if (slot < rows - 1) {
+			r->attr.valid = false;
+			if (ctrl->cfg->route_write(ctrl, last, r)) {
+				otto_l3_rows_stale(ctrl, r, last);
+				return;
+			}
+		}
+
+		/* The IPv4 routes get the rows of the slot back */
+		if (otto_l3_v4_rows_shift(ctrl, r, rows, rows - 1) == -EAGAIN)
+			otto_l3_rows_stale(ctrl, r, last);
+
+		return;
+	}
+
+	v6_rows = otto_l3_prefix_rows(ctrl, ROUTE_TYPE_IP6UC, 0);
+	pos = otto_l3_v4_pos(ctrl, r->row, rows, v6_rows);
+	last = otto_l3_v4_row(ctrl, rows - 1, v6_rows);
+	if (r->row >= last)
+		return;
+
+	for (int p = pos + 1; p < rows; p++)
+		if (ctrl->cfg->route_rows_move(ctrl, otto_l3_v4_row(ctrl, p - 1, v6_rows),
+					       otto_l3_v4_row(ctrl, p, v6_rows), 1)) {
+			otto_l3_rows_stale(ctrl, r, otto_l3_v4_row(ctrl, p, v6_rows));
 			return;
 		}
 
-		list_for_each_entry(q, &ctrl->routes_list, list)
-			if (!q->is_host_route && q->attr.type == r->attr.type &&
-			    q->row > r->row)
-				q->row--;
+	list_for_each_entry(q, &ctrl->routes_list, list) {
+		if (q->is_host_route || q->attr.type != r->attr.type || q->row <= r->row)
+			continue;
+
+		pos = otto_l3_v4_pos(ctrl, q->row, rows, v6_rows);
+		q->row = otto_l3_v4_row(ctrl, pos - 1, v6_rows);
 	}
 
 	/* The tail now holds a copy of the row the block has pulled up. */
@@ -6342,6 +6510,7 @@ const struct otto_l3_config otto_l3_838x_cfg = {
 	.route_rows_move = otto_l3_83xx_route_rows_move,
 	.v6_slot_to_row = otto_l3_83xx_v6_slot_to_row,
 	.v6_row_to_slot = otto_l3_83xx_v6_row_to_slot,
+	.v4_pos_to_row = otto_l3_83xx_v4_pos_to_row,
 	.route_matches = otto_l3_83xx_route_matches,
 	.route_write = otto_l3_83xx_route_write,
 	.prefix_rows = PIE_ROUTE_ROWS,
@@ -6361,6 +6530,7 @@ const struct otto_l3_config otto_l3_839x_cfg = {
 	.route_rows_move = otto_l3_83xx_route_rows_move,
 	.v6_slot_to_row = otto_l3_83xx_v6_slot_to_row,
 	.v6_row_to_slot = otto_l3_83xx_v6_row_to_slot,
+	.v4_pos_to_row = otto_l3_83xx_v4_pos_to_row,
 	.route_matches = otto_l3_83xx_route_matches,
 	.route_write = otto_l3_83xx_route_write,
 	.prefix_rows = PIE_ROUTE_ROWS,
@@ -6388,6 +6558,7 @@ const struct otto_l3_config otto_l3_930x_cfg = {
 	.route_rows_move = otto_l3_930x_route_rows_move,
 	.v6_slot_to_row = otto_l3_930x_v6_slot_to_row,
 	.v6_row_to_slot = otto_l3_930x_v6_row_to_slot,
+	.v4_pos_to_row = otto_l3_930x_v4_pos_to_row,
 	.route_matches = otto_l3_930x_route_matches,
 	.route_write = otto_l3_930x_route_write,
 	.prefix_rows = MAX_ROUTES,

@@ -173,6 +173,12 @@ struct otto_l3_config {
 	 */
 	int (*v6_slot_to_row)(struct otto_l3_ctrl *ctrl, int slot);
 	int (*v6_row_to_slot)(struct otto_l3_ctrl *ctrl, int row);
+	/* Prefix table row of the IPv4 route at a position, the positions
+	 * counted from the first IPv4 route, while there are that many IPv6
+	 * routes; negative when the position has no row. Every family that
+	 * moves prefix rows has it.
+	 */
+	int (*v4_pos_to_row)(struct otto_l3_ctrl *ctrl, int pos, int v6_routes);
 	/* 1 when a prefix row holds the route, 0 when it holds nothing or
 	 * another one, negative when it could not be read. Every family that
 	 * moves prefix rows has it.
