@@ -1399,6 +1399,16 @@ static int otto_l3_alloc_router_mac(struct otto_l3_ctrl *ctrl, u64 mac)
 			continue;
 		}
 		if (m.valid && m.mac == mac) {
+			/* Every route asks for the MAC of its device. Writing
+			 * an entry takes it out of the lookup for a moment,
+			 * and a frame that arrives then is not routed but
+			 * goes to the CPU, so one this driver wrote stays as
+			 * it is.
+			 */
+			if (test_bit(i, ctrl->router_mac_bm)) {
+				mutex_unlock(ctrl->lock);
+				return 0;
+			}
 			free_mac = i;
 			break;
 		}
