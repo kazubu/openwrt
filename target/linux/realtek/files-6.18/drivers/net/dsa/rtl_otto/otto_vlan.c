@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <asm/mach-rtl-otto/mach-rtl-otto.h>
+#include <linux/debugfs.h>
 #include <linux/if_bridge.h>
 #include <linux/regmap.h>
 #include <net/dsa.h>
@@ -1159,4 +1160,63 @@ int otto_vlan_msti_set(struct dsa_switch *ds, struct dsa_bridge bridge,
 	}
 
 	return 0;
+}
+
+/* The VLANs that have a member, one "VID: profile | ports" line each, a port
+ * that sends the VLAN tagged with a "t" behind its number
+ */
+static int otto_vlan_show(struct seq_file *m, void *v)
+{
+	struct otto_dsa_priv *priv = m->private;
+
+	guard(mutex)(&priv->reg_mutex);
+
+	for (int vid = 0; vid < MAX_VLANS; vid++) {
+		struct otto_vlan_info info = {};
+
+		if (!((vid + 1) % 64))
+			cond_resched();
+
+		priv->r->vlan_tables_read(vid, &info);
+		if (!info.member_ports)
+			continue;
+
+		seq_printf(m, "%d: %d |", vid, info.profile_id);
+		for (int port = 0; port < BITS_PER_TYPE(info.member_ports); port++) {
+			if (info.member_ports & BIT_ULL(port))
+				seq_printf(m, " %d%s", port,
+					   info.untagged_ports & BIT_ULL(port) ? "" : "t");
+		}
+		seq_putc(m, '\n');
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(otto_vlan);
+
+static void otto_vlan_dbgfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+#define OTTO_VLAN_DBG_ROOT_DIR	"realtek_otto_vlan"
+
+void otto_vlan_dbgfs_init(struct otto_dsa_priv *priv)
+{
+	struct device *dev = priv->dev;
+	struct dentry *root;
+
+	root = debugfs_create_dir(OTTO_VLAN_DBG_ROOT_DIR, NULL);
+	if (IS_ERR(root)) {
+		/* -ENODEV is a kernel built without debugfs, not a failure */
+		if (PTR_ERR(root) != -ENODEV)
+			dev_warn(dev, "could not create %s debugfs directory\n",
+				 OTTO_VLAN_DBG_ROOT_DIR);
+		return;
+	}
+
+	if (devm_add_action_or_reset(dev, otto_vlan_dbgfs_remove, root))
+		return;
+
+	debugfs_create_file("vlans", 0400, root, priv, &otto_vlan_fops);
 }

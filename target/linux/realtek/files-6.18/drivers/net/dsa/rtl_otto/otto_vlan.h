@@ -147,4 +147,6 @@ int otto_vlan_port_fast_age(struct dsa_switch *ds, int port, u16 vid);
 int otto_vlan_msti_set(struct dsa_switch *ds, struct dsa_bridge bridge,
 		       const struct switchdev_vlan_msti *msti);
 
+void otto_vlan_dbgfs_init(struct otto_dsa_priv *priv);
+
 #endif /* _OTTO_VLAN_H */

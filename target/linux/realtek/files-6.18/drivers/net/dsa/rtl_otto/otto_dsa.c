@@ -1051,6 +1051,7 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
 	}
 
 	otto_fdb_dbgfs_init(priv);
+	otto_vlan_dbgfs_init(priv);
 
 	if (priv->r->lag_switch_init)
 		priv->r->lag_switch_init(priv);
